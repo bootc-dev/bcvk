@@ -186,11 +186,29 @@ pub fn smbios_cred_for_root_ssh(pubkey: &str) -> Result<String> {
 /// Convert SSH public key to systemd tmpfiles.d configuration.
 ///
 /// Generates configuration to create `/root/.ssh` directory (0750) and
-/// `/root/.ssh/authorized_keys` file (700) with the Base64-encoded SSH key.
-/// Uses `f+~` to append to existing authorized_keys files.
+/// `/root/.ssh/authorized_keys` file (600) with the Base64-encoded SSH key.
+/// Preserves existing authorized keys.
 pub fn key_to_root_tmpfiles_d(pubkey: &str) -> String {
+    format!(
+        "d /root/.ssh 0750 - - -\n{}",
+        key_to_authorized_keys_tmpfiles_d(pubkey, "/root/.ssh/authorized_keys", "root")
+    )
+}
+
+/// Convert an SSH public key to systemd tmpfiles.d configuration.
+///
+/// The parent directory must already exist. The file is created with ownership
+/// for `ssh_user` when absent, then the Base64-encoded key is appended without
+/// replacing any existing authorized keys.
+pub fn key_to_authorized_keys_tmpfiles_d(
+    pubkey: &str,
+    authorized_keys_path: &str,
+    ssh_user: &str,
+) -> String {
     let buf = data_encoding::BASE64.encode(pubkey.as_bytes());
-    format!("d /root/.ssh 0750 - - -\nf+~ /root/.ssh/authorized_keys 700 - - - {buf}\n")
+    format!(
+        "f {authorized_keys_path} 0600 {ssh_user} - - -\nw+~ {authorized_keys_path} - - - - {buf}\n"
+    )
 }
 
 #[cfg(test)]
@@ -205,8 +223,17 @@ mod tests {
     /// Test tmpfiles.d configuration generation
     #[test]
     fn test_key_to_root_tmpfiles_d() {
-        let expected = "d /root/.ssh 0750 - - -\nf+~ /root/.ssh/authorized_keys 700 - - - c3NoLXJzYSBBQUFBQjNOemFDMXljMkVBQUFBREFRQUJBQUFCQVFDLi4u\n";
+        let expected = "d /root/.ssh 0750 - - -\nf /root/.ssh/authorized_keys 0600 root - - -\nw+~ /root/.ssh/authorized_keys - - - - c3NoLXJzYSBBQUFBQjNOemFDMXljMkVBQUFBREFRQUJBQUFCQVFDLi4u\n";
         assert_eq!(key_to_root_tmpfiles_d(STUBKEY), expected);
+    }
+
+    #[test]
+    fn test_key_to_custom_authorized_keys_tmpfiles_d() {
+        let expected = "f /etc/ssh/auth_keys/build 0600 build - - -\nw+~ /etc/ssh/auth_keys/build - - - - c3NoLXJzYSBBQUFBQjNOemFDMXljMkVBQUFBREFRQUJBQUFCQVFDLi4u\n";
+        assert_eq!(
+            key_to_authorized_keys_tmpfiles_d(STUBKEY, "/etc/ssh/auth_keys/build", "build"),
+            expected
+        );
     }
 
     /// Test SMBIOS credential generation and format validation
