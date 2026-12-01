@@ -6,7 +6,7 @@
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::ErrorKind;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::pin::Pin;
 use std::process::{Child, Command, Output, Stdio};
@@ -18,9 +18,8 @@ use cap_std_ext::cmdext::{CapStdExtCommandExt, CmdFds};
 use color_eyre::eyre::{eyre, Context};
 use color_eyre::Result;
 use libc::{VMADDR_CID_ANY, VMADDR_PORT_ANY};
-use nix::sys::socket::{accept, bind, getsockname, socket, AddressFamily, SockFlag, SockType};
 use tracing::{debug, trace, warn};
-use vsock::VsockAddr;
+use vsock::{VsockAddr, VsockListener};
 
 use crate::VirtiofsConfig;
 
@@ -1034,45 +1033,30 @@ impl RunningQemu {
 
         let sd_notification = if let Some(target) = config.systemd_notify.take() {
             color_eyre::eyre::ensure!(vsockdata.is_some());
-            let vsock = socket(
-                AddressFamily::Vsock,
-                SockType::Stream,
-                SockFlag::SOCK_CLOEXEC,
-                None,
-            )
-            .map_err(|e| eyre!("Failed to create AF_VSOCK stream socket: {}", e))?;
-
             // Bind to host address with ANY port - let kernel allocate a free port
-            let addr = VsockAddr::new(VMADDR_CID_ANY, VMADDR_PORT_ANY);
-            bind(vsock.as_raw_fd(), &addr)
-                .map_err(|e| eyre!("Failed to bind AF_VSOCK stream socket: {}", e))?;
+            let listener = VsockListener::bind_with_cid_port(VMADDR_CID_ANY, VMADDR_PORT_ANY)
+                .map_err(|e| eyre!("Failed to create/bind/listen on AF_VSOCK socket: {}", e))?;
 
-            let port = getsockname(vsock.as_raw_fd())?;
+            let port = listener
+                .local_addr()
+                .context("Getting AF_VSOCK local address")?;
             debug!("Listening on AF_VSOCK {port}");
 
-            // Start listening before spawning the thread
-            nix::sys::socket::listen(&vsock, nix::sys::socket::Backlog::new(5).unwrap())
-                .map_err(|e| eyre!("Failed to listen on AF_VSOCK: {}", e))?;
-
             let copier = std::thread::spawn(move || -> Result<()> {
-                use std::io::Write;
+                use std::io::{Read, Write};
 
                 debug!("AF_VSOCK listener thread started, waiting for systemd notifications");
                 let mut target = target;
 
                 // Accept connections and copy data to target file
                 loop {
-                    match accept(vsock.as_raw_fd()) {
-                        Ok(client_fd) => {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
                             debug!("Accepted systemd notification connection");
 
                             // Read from socket and write to file
                             let mut buffer = [0u8; 4096];
-                            match nix::sys::socket::recv(
-                                client_fd,
-                                &mut buffer,
-                                nix::sys::socket::MsgFlags::empty(),
-                            ) {
+                            match stream.read(&mut buffer) {
                                 Ok(bytes_read) if bytes_read > 0 => {
                                     let data = &buffer[..bytes_read];
                                     trace!("Received systemd notification ({} bytes)", bytes_read);
@@ -1089,13 +1073,6 @@ impl RunningQemu {
                                     warn!("Failed to receive data: {}", e);
                                 }
                             }
-
-                            // Close client connection
-                            let _ = nix::unistd::close(client_fd);
-                        }
-                        Err(nix::errno::Errno::EAGAIN) => {
-                            // No connection available, sleep briefly
-                            std::thread::sleep(Duration::from_millis(100));
                         }
                         Err(e) => {
                             warn!("Failed to accept connection: {}", e);
