@@ -13,6 +13,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-error = { version = "0.2.0" }
 cap-std-ext = "5.1.2"
 xshell = "0.2.7"
+zlink = { version = "0.9", default-features = false, features = ["tokio", "introspection", "proxy", "server", "service", "tracing"] }
 
 [workspace.lints.rust]
 # Require an extra opt-in for unsafe
