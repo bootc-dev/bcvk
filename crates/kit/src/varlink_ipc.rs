@@ -163,23 +163,39 @@ fn ephemeral_join_err(e: tokio::task::JoinError) -> EphemeralError {
 // Service implementation
 // ---------------------------------------------------------------------------
 
-/// Combined varlink service exposing images, ephemeral, and todisk interfaces.
+/// The `io.bootc.vk.images` varlink interface.
 #[derive(Debug)]
-struct BcvkService;
+struct ImagesInterface;
+
+/// The `io.bootc.vk.ephemeral` varlink interface.
+#[derive(Debug)]
+struct EphemeralInterface;
+
+/// The `io.bootc.vk.todisk` varlink interface.
+#[derive(Debug)]
+struct ToDiskInterface;
+
+/// Combined varlink service exposing images, ephemeral, and todisk interfaces.
+#[derive(Debug, zlink::Service)]
+#[zlink(
+    vendor = "io.bootc.vk",
+    product = "bcvk",
+    version = "0.1.0",
+    url = "https://github.com/bootc-dev/bcvk"
+)]
+struct BcvkService {
+    images: ImagesInterface,
+    ephemeral: EphemeralInterface,
+    todisk: ToDiskInterface,
+}
 
 /// Version of the varlink API itself (independent of the crate version).
 /// Only referenced by the unit test that guards against attribute drift.
 #[cfg(test)]
 const VARLINK_API_VERSION: &str = "0.1.0";
 
-#[zlink::service(
-    interface = "io.bootc.vk.images",
-    vendor = "io.bootc.vk",
-    product = "bcvk",
-    version = "0.1.0",
-    url = "https://github.com/bootc-dev/bcvk"
-)]
-impl BcvkService {
+#[zlink::interface("io.bootc.vk.images")]
+impl ImagesInterface {
     /// List bootc image names (those with `containers.bootc=1`).
     async fn list(&self) -> Result<ListReply, ImagesError> {
         let entries = tokio::task::spawn_blocking(crate::images::list)
@@ -199,12 +215,14 @@ impl BcvkService {
 
         Ok(ListReply { images })
     }
+}
 
+#[zlink::interface("io.bootc.vk.ephemeral")]
+impl EphemeralInterface {
     /// List ephemeral VM container IDs (those with `bcvk.ephemeral=1`).
     ///
     /// Returns only the container IDs; use `podman inspect <id>` for
     /// further details like state, image, or creation time.
-    #[zlink(interface = "io.bootc.vk.ephemeral")]
     async fn ps(&self) -> Result<PsReply, EphemeralError> {
         let containers = tokio::task::spawn_blocking(crate::ephemeral::list_ephemeral_containers)
             .await
@@ -222,7 +240,6 @@ impl BcvkService {
     /// Always runs detached. The returned container ID can be used with
     /// `podman inspect`, `podman rm -f`, or passed to `GetSshConnectionInfo`.
     /// See [`EphemeralRunOpts`] for additional options.
-    #[zlink(interface = "io.bootc.vk.ephemeral")]
     async fn run(
         &self,
         image: String,
@@ -304,7 +321,6 @@ impl BcvkService {
     ///
     /// This does not verify that SSH is actually ready -- the caller
     /// should retry on connection failure.
-    #[zlink(interface = "io.bootc.vk.ephemeral")]
     async fn get_ssh_connection_info(
         &self,
         container_id: String,
@@ -321,7 +337,10 @@ impl BcvkService {
             port: 2222,
         })
     }
+}
 
+#[zlink::interface("io.bootc.vk.todisk")]
+impl ToDiskInterface {
     /// Create a bootable disk image from a container image.
     ///
     /// This is a long-running operation that orchestrates disk creation,
@@ -337,7 +356,6 @@ impl BcvkService {
     /// - `filesystem`: optional root filesystem type (e.g. `"ext4"`, `"xfs"`)
     /// - `root_size`: optional root partition size (e.g. `"8G"`)
     /// - `kargs`: optional kernel arguments
-    #[zlink(interface = "io.bootc.vk.todisk")]
     async fn to_disk(
         &self,
         source_image: String,
@@ -527,7 +545,14 @@ pub(crate) async fn try_serve_varlink() -> color_eyre::Result<bool> {
     };
 
     tracing::debug!("Socket activation detected, serving varlink");
-    let server = zlink::Server::new(listener, BcvkService);
+    let server = zlink::Server::new(
+        listener,
+        BcvkService {
+            images: ImagesInterface,
+            ephemeral: EphemeralInterface,
+            todisk: ToDiskInterface,
+        },
+    );
     tokio::select! {
         result = server.run() => result?,
         _ = tokio::signal::ctrl_c() => {
@@ -543,12 +568,12 @@ mod tests {
 
     #[test]
     fn varlink_version_is_consistent() {
-        // The version in the #[zlink::service] attribute must match
+        // The version in the #[zlink(...)] attribute on BcvkService must match
         // VARLINK_API_VERSION. Unfortunately zlink doesn't let us use a
         // const in attribute position, so this test catches drift.
         assert_eq!(
             VARLINK_API_VERSION, "0.1.0",
-            "VARLINK_API_VERSION must match the #[zlink::service] version attribute"
+            "VARLINK_API_VERSION must match the BcvkService #[zlink(version)] attribute"
         );
     }
 }
