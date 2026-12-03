@@ -109,7 +109,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v7
         with:
-          name: bcvk-binary
+          name: bcvk-binary-x86_64
           path: |
             target/bcvk-*.tar.gz
             target/bcvk-*.tar.gz.sha256
@@ -117,7 +117,7 @@ jobs:
 
   publish-binary:
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, build-aarch64]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
@@ -135,7 +135,8 @@ jobs:
       - name: Download bcvk binary artifacts
         uses: actions/download-artifact@v8
         with:
-          name: bcvk-binary
+          pattern: bcvk-binary-{x86_64,aarch64}
+          merge-multiple: true
 
       - name: Login to GitHub Container Registry
         run: |
@@ -147,6 +148,36 @@ jobs:
             ARCH=$(echo "$file" | sed 's/bcvk-\(.*\)-unknown-linux-gnu\.tar\.gz/\1/')
             oras push "ghcr.io/bootc-dev/bcvk-binary:${ARCH}-latest" "$file:application/gzip" "${file}.sha256:text/plain"
           done
+
+  build-aarch64:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: sudo apt update && sudo apt install -y just go-md2man pkg-config libssl-dev
+
+      - name: Setup Rust
+        uses: bootc-dev/actions/setup-rust@main
+
+      - name: Build
+        run: just validate && just build
+
+      - name: Create bcvk archive
+        run: just archive
+
+      - name: Upload aarch64 binary artifacts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: bcvk-binary-aarch64
+          path: |
+            target/bcvk-aarch64-unknown-linux-gnu.tar.gz
+            target/bcvk-aarch64-unknown-linux-gnu.tar.gz.sha256
+          retention-days: 7
 
   integration-tests:
     runs-on: ubuntu-26.04
@@ -218,7 +249,7 @@ jobs:
   # Accepts 'skipped' as success so that merge_group-only jobs don't block PRs.
   required-checks:
     if: always()
-    needs: [changes, build-macos, build, integration-tests]
+    needs: [changes, build-macos, build, build-aarch64, integration-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs
