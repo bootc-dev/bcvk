@@ -27,6 +27,9 @@ pub struct PodmanBootcDomain {
     pub vcpus: Option<u32>,
     /// Disk path
     pub disk_path: Option<String>,
+    /// Paths of the blank disks attached with `--extra-disk`, in order
+    #[serde(default)]
+    pub extra_disks: Vec<String>,
     /// User-defined labels for organizing domains
     pub labels: Vec<String>,
     /// SSH port for connecting to the domain
@@ -47,6 +50,14 @@ impl PodmanBootcDomain {
     #[allow(dead_code)]
     pub fn is_stopped(&self) -> bool {
         self.state == "shut off"
+    }
+
+    /// Paths of all of the domain's disk images: the boot disk, then any extra disks
+    pub fn disk_paths(&self) -> impl Iterator<Item = &str> {
+        self.disk_path
+            .iter()
+            .chain(&self.extra_disks)
+            .map(String::as_str)
     }
 
     /// Get status as string for display
@@ -189,6 +200,7 @@ impl DomainLister {
 
         // Extract disk path from first disk device
         let disk_path = extract_disk_path(&dom);
+        let extra_disks = extract_extra_disk_paths(dom);
 
         // Extract SSH port
         let ssh_port = dom
@@ -205,6 +217,7 @@ impl DomainLister {
             memory_mb,
             vcpus,
             disk_path,
+            extra_disks,
             labels,
             ssh_port,
             has_ssh_key,
@@ -237,6 +250,10 @@ impl DomainLister {
             memory_mb: metadata.as_ref().and_then(|m| m.memory_mb),
             vcpus: metadata.as_ref().and_then(|m| m.vcpus),
             disk_path: metadata.as_ref().and_then(|m| m.disk_path.clone()),
+            extra_disks: metadata
+                .as_ref()
+                .map(|m| m.extra_disks.clone())
+                .unwrap_or_default(),
             labels: metadata
                 .as_ref()
                 .map(|m| m.labels.clone())
@@ -305,6 +322,7 @@ struct PodmanBootcDomainMetadata {
     memory_mb: Option<u32>,
     vcpus: Option<u32>,
     disk_path: Option<String>,
+    extra_disks: Vec<String>,
     labels: Vec<String>,
     ssh_port: Option<u16>,
     has_ssh_key: bool,
@@ -319,6 +337,26 @@ fn extract_disk_path(dom: &xml_utils::XmlNode) -> Option<String> {
         .and_then(|disk_node| disk_node.find("source"))
         .and_then(|source_node| source_node.attributes.get("file"))
         .map(|path| path.clone())
+}
+
+/// Extract the paths of the `--extra-disk` disks, recognized by their serial
+fn extract_extra_disk_paths(dom: &xml_utils::XmlNode) -> Vec<String> {
+    let Some(devices) = dom.find("devices") else {
+        return Vec::new();
+    };
+    devices
+        .children
+        .iter()
+        .filter(|node| node.name == "disk")
+        .filter(|disk| {
+            disk.find("serial").is_some_and(|serial| {
+                serial
+                    .text_content()
+                    .starts_with(crate::libvirt::domain::EXTRA_DISK_SERIAL_PREFIX)
+            })
+        })
+        .filter_map(|disk| disk.find("source")?.attributes.get("file").cloned())
+        .collect()
 }
 
 /// Recursively find a disk element with type="file"
@@ -418,6 +456,43 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_extra_disk_paths() {
+        let xml = r#"
+        <domain>
+            <devices>
+                <disk type="file" device="disk">
+                    <source file="/pool/vm.qcow2"/>
+                    <target dev="vda" bus="virtio"/>
+                </disk>
+                <disk type="file" device="disk">
+                    <source file="/pool/vm_extra-0.qcow2"/>
+                    <target dev="vdb" bus="virtio"/>
+                    <serial>bcvk-extra-0</serial>
+                </disk>
+                <disk type="file" device="disk">
+                    <source file="/pool/vm_extra-1.qcow2"/>
+                    <target dev="vdc" bus="virtio"/>
+                    <serial>bcvk-extra-1</serial>
+                </disk>
+                <disk type="file" device="disk">
+                    <source file="/pool/vm_ignition.json"/>
+                    <target dev="vdd" bus="virtio"/>
+                    <serial>ignition</serial>
+                </disk>
+            </devices>
+        </domain>
+        "#;
+
+        let dom = xml_utils::parse_xml_dom(xml).unwrap();
+        let extra_disks = extract_extra_disk_paths(&dom);
+        assert_eq!(
+            extra_disks,
+            ["/pool/vm_extra-0.qcow2", "/pool/vm_extra-1.qcow2"]
+        );
+        assert_eq!(extract_disk_path(&dom).as_deref(), Some("/pool/vm.qcow2"));
+    }
+
+    #[test]
     fn test_domain_status_mapping() {
         let domain = PodmanBootcDomain {
             name: "test".to_string(),
@@ -427,6 +502,7 @@ mod tests {
             memory_mb: None,
             vcpus: None,
             disk_path: None,
+            extra_disks: vec![],
             labels: vec![],
             ssh_port: None,
             has_ssh_key: false,
@@ -445,6 +521,7 @@ mod tests {
             memory_mb: None,
             vcpus: None,
             disk_path: None,
+            extra_disks: vec![],
             labels: vec![],
             ssh_port: None,
             has_ssh_key: false,

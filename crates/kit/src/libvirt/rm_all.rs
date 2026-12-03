@@ -64,7 +64,7 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmAllOpts)
             if let Some(ref image) = domain.image {
                 println!("    Image: {}", image);
             }
-            if let Some(ref disk_path) = domain.disk_path {
+            for disk_path in domain.disk_paths() {
                 println!("    Disk: {}", disk_path);
             }
             if !domain.labels.is_empty() {
@@ -108,10 +108,10 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmAllOpts)
             }
         }
 
-        // Remove disk manually if it exists (unmanaged storage)
-        if let Some(ref disk_path) = domain.disk_path {
+        // Remove disks manually if they exist (unmanaged storage)
+        for disk_path in domain.disk_paths() {
             if std::path::Path::new(disk_path).exists() {
-                println!("  Removing disk image...");
+                println!("  Removing disk image {}...", disk_path);
                 if let Err(e) = std::fs::remove_file(disk_path) {
                     eprintln!(
                         "  Warning: Failed to remove disk file '{}': {}",

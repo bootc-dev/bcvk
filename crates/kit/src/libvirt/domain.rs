@@ -23,6 +23,12 @@ pub struct VirtiofsFilesystem {
     pub readonly: bool,
 }
 
+/// Serial number prefix of the blank disks attached with `--extra-disk`
+///
+/// The Nth extra disk (from 0) gets the serial `bcvk-extra-N`, so the guest
+/// finds it at `/dev/disk/by-id/virtio-bcvk-extra-N`.
+pub(crate) const EXTRA_DISK_SERIAL_PREFIX: &str = "bcvk-extra-";
+
 /// Configuration for firmware debug log output
 #[derive(Debug, Clone)]
 pub enum FirmwareLogOutput {
@@ -41,7 +47,8 @@ pub struct DomainBuilder {
     memory: Option<u64>, // in MB
     vcpus: Option<u32>,
     disk_path: Option<String>,
-    transient_disk: bool, // Use transient disk with temporary overlay
+    transient_disk: bool,     // Use transient disk with temporary overlay
+    extra_disks: Vec<String>, // Blank qcow2 disks attached after the boot disk
     network: Option<String>,
     graphical_console: bool,
     kernel_args: Option<String>,
@@ -79,6 +86,7 @@ impl DomainBuilder {
             vcpus: None,
             disk_path: None,
             transient_disk: false,
+            extra_disks: Vec::new(),
             network: None,
             graphical_console: false,
             kernel_args: None,
@@ -128,6 +136,12 @@ impl DomainBuilder {
     /// Enable transient disk (creates temporary overlay, base disk opened read-only)
     pub fn with_transient_disk(mut self, transient: bool) -> Self {
         self.transient_disk = transient;
+        self
+    }
+
+    /// Attach a qcow2 disk after the boot disk, with the next `bcvk-extra-N` serial
+    pub fn with_extra_disk(mut self, disk_path: &str) -> Self {
+        self.extra_disks.push(disk_path.to_string());
         self
     }
 
@@ -430,12 +444,27 @@ impl DomainBuilder {
             writer.end_element("disk")?;
         }
 
+        // Extra blank disks, in order right after the boot disk (vda), so the
+        // guest enumerates them as vdb, vdc, ...
+        for (idx, extra_disk) in self.extra_disks.iter().enumerate() {
+            writer.start_element("disk", &[("type", "file"), ("device", "disk")])?;
+            writer.write_empty_element("driver", &[("name", "qemu"), ("type", "qcow2")])?;
+            writer.write_empty_element("source", &[("file", extra_disk)])?;
+            writer.write_empty_element(
+                "target",
+                &[("dev", &virtio_disk_target(idx + 1)), ("bus", "virtio")],
+            )?;
+            writer.write_text_element("serial", &format!("{EXTRA_DISK_SERIAL_PREFIX}{idx}"))?;
+            writer.end_element("disk")?;
+        }
+
         // Ignition config disk (virtio-blk with serial="ignition" for s390x/ppc64le)
         if let Some(ref ignition_disk) = self.ignition_disk_path {
+            let target_dev = virtio_disk_target(self.extra_disks.len() + 1);
             writer.start_element("disk", &[("type", "file"), ("device", "disk")])?;
             writer.write_empty_element("driver", &[("name", "qemu"), ("type", "raw")])?;
             writer.write_empty_element("source", &[("file", ignition_disk)])?;
-            writer.write_empty_element("target", &[("dev", "vdb"), ("bus", "virtio")])?;
+            writer.write_empty_element("target", &[("dev", &target_dev), ("bus", "virtio")])?;
             writer.write_text_element("serial", "ignition")?;
             writer.write_empty_element("readonly", &[])?;
             writer.end_element("disk")?;
@@ -637,6 +666,18 @@ impl DomainBuilder {
     }
 }
 
+/// libvirt target name of the virtio disk at `index`: vda, ..., vdz, vdaa, ...
+fn virtio_disk_target(index: usize) -> String {
+    let mut suffix = Vec::new();
+    let mut n = index + 1;
+    while n > 0 {
+        n -= 1;
+        suffix.push(char::from(b'a' + (n % 26) as u8));
+        n /= 26;
+    }
+    format!("vd{}", suffix.iter().rev().collect::<String>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +702,88 @@ mod tests {
         assert!(xml.contains(&format!("arch=\"{}\"", arch)));
 
         // Libvirt will automatically detect the appropriate emulator
+    }
+
+    #[test]
+    fn test_virtio_disk_target() {
+        for (index, expected) in [
+            (0, "vda"),
+            (1, "vdb"),
+            (25, "vdz"),
+            (26, "vdaa"),
+            (701, "vdzz"),
+        ] {
+            assert_eq!(virtio_disk_target(index), expected, "index {index}");
+        }
+    }
+
+    #[test]
+    fn test_extra_disks() {
+        // (extra disks, ignition disk) -> expected (source, target dev, serial) after vda
+        let cases: &[(&[&str], Option<&str>, &[(&str, &str, &str)])] = &[
+            (&[], None, &[]),
+            (&[], Some("/ign.json"), &[("/ign.json", "vdb", "ignition")]),
+            (
+                &["/p/vm_extra-0.qcow2", "/p/vm_extra-1.qcow2"],
+                None,
+                &[
+                    ("/p/vm_extra-0.qcow2", "vdb", "bcvk-extra-0"),
+                    ("/p/vm_extra-1.qcow2", "vdc", "bcvk-extra-1"),
+                ],
+            ),
+            (
+                &["/p/vm_extra-0.qcow2"],
+                Some("/ign.json"),
+                &[
+                    ("/p/vm_extra-0.qcow2", "vdb", "bcvk-extra-0"),
+                    ("/ign.json", "vdc", "ignition"),
+                ],
+            ),
+        ];
+        for (extra_disks, ignition, expected) in cases {
+            let mut builder = DomainBuilder::new()
+                .with_name("test-extra-disks")
+                .with_disk("/p/vm.qcow2");
+            for path in *extra_disks {
+                builder = builder.with_extra_disk(path);
+            }
+            if let Some(ignition) = ignition {
+                builder = builder.with_ignition_disk(ignition.to_string());
+            }
+            let xml = builder.build_xml().unwrap();
+            let dom = crate::xml_utils::parse_xml_dom(&xml).unwrap();
+            let devices = dom.find("devices").unwrap();
+            let disks: Vec<_> = devices
+                .children
+                .iter()
+                .filter(|n| n.name == "disk")
+                .map(|disk| {
+                    let attr = |elem: &str, name: &str| {
+                        disk.find(elem)
+                            .and_then(|n| n.attributes.get(name))
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    (
+                        attr("source", "file"),
+                        attr("target", "dev"),
+                        disk.find("serial")
+                            .map(|n| n.text_content().to_string())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let mut want = vec![("/p/vm.qcow2".to_string(), "vda".to_string(), String::new())];
+            want.extend(
+                expected
+                    .iter()
+                    .map(|(s, t, n)| (s.to_string(), t.to_string(), n.to_string())),
+            );
+            assert_eq!(
+                disks, want,
+                "extra disks {extra_disks:?}, ignition {ignition:?}"
+            );
+        }
     }
 
     #[test]

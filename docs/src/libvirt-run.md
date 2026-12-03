@@ -45,6 +45,28 @@ mkdir -p /mnt/src
 mount -t virtiofs src /mnt/src
 ```
 
+## Extra Disks
+
+Attach blank disks with `--extra-disk SIZE`, repeated once per disk, for
+example to test a separate `/var` or `/boot`:
+
+```bash
+bcvk libvirt run \
+  --extra-disk 2G \
+  --extra-disk 1G \
+  quay.io/centos-bootc/centos-bootc:stream10
+```
+
+The disks follow the boot disk (`/dev/vda`) in order, as `/dev/vdb`,
+`/dev/vdc`, and so on. For a stable name, the Nth disk (from 0) has the
+serial `bcvk-extra-N`, so it is also
+`/dev/disk/by-id/virtio-bcvk-extra-N`.
+
+They are sparse qcow2 images in the libvirt storage pool, named after the VM
+(`NAME_extra-N.qcow2`), and `bcvk libvirt rm` removes them with the VM.
+For a `--transient` VM they are removed from the pool once the VM has
+started, and go away when it stops.
+
 ## Container Storage Integration
 
 Access host container storage for bootc upgrades:
