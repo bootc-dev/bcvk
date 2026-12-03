@@ -203,7 +203,9 @@ pub(crate) fn parse_size(size_str: &str) -> Result<u64> {
         .parse()
         .map_err(|_| eyre!("Invalid number in size: {}", number_str))?;
 
-    Ok(number * multiplier)
+    number
+        .checked_mul(multiplier)
+        .ok_or_else(|| eyre!("Size too large: {}", size_str))
 }
 
 /// Parse a memory string (like "2G", "1024M", "512") to megabytes
@@ -247,4 +249,32 @@ pub(crate) fn parse_memory_to_mb(memory_str: &str) -> Result<u32> {
     let total_mb = (number * bytes_per_unit) / mib;
 
     Ok(total_mb as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_size() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cases: &[(&str, Option<u64>)] = &[
+            ("1024", Some(1024)),
+            ("512B", Some(512)),
+            ("4k", Some(4096)),
+            ("5120M", Some(5 * GIB)),
+            ("2G", Some(2 * GIB)),
+            ("2GB", Some(2 * GIB)),
+            (" 1T ", Some(1024 * GIB)),
+            ("", None),
+            ("G", None),
+            ("1.5G", None),
+            ("-1G", None),
+            ("2X", None),
+            ("16777216T", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_size(input).ok(), *expected, "input {input:?}");
+        }
+    }
 }
