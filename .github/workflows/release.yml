@@ -9,13 +9,15 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Create Release
+  prepare:
+    name: Prepare release
     if: |
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.merged == true &&
-       contains(github.event.pull_request.labels.*.name, 'release'))
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.extract_version.outputs.TAG_NAME }}
+      version: ${{ steps.extract_version.outputs.version }}
     steps:
       - uses: actions/create-github-app-token@v3
         id: app-token
@@ -32,10 +34,7 @@ jobs:
       - name: Extract version
         id: extract_version
         run: |
-          # Extract version from crates/kit/Cargo.toml
           VERSION=$(cargo read-manifest --manifest-path crates/kit/Cargo.toml | jq -r '.version')
-
-          # Validate version format
           if ! echo "$VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' >/dev/null; then
             echo "Error: Invalid version format in Cargo.toml: $VERSION"
             exit 1
@@ -46,7 +45,6 @@ jobs:
           echo "TAG_NAME=v$VERSION" >> $GITHUB_OUTPUT
 
       - name: Import GPG key
-        if: github.event_name != 'push'
         uses: crazy-max/ghaction-import-gpg@v7
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -56,7 +54,6 @@ jobs:
           git_tag_gpgsign: true
 
       - name: Create and push tag
-        if: github.event_name != 'push'
         run: |
           VERSION="${{ steps.extract_version.outputs.version }}"
           TAG_NAME="v$VERSION"
@@ -69,14 +66,26 @@ jobs:
           git tag -s -m "Release $VERSION" "$TAG_NAME"
           git push origin "$TAG_NAME"
 
-          echo "Successfully created and pushed tag $TAG_NAME"
-
-          git checkout "$TAG_NAME"
+  build-binaries:
+    name: Build ${{ matrix.arch }} binary
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag_name }}
 
       - name: Install dependencies
-        run: |
-          sudo apt update
-          sudo apt install -y just pkg-config go-md2man libssl-dev
+        run: sudo apt update && sudo apt install -y just pkg-config go-md2man libssl-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -84,57 +93,108 @@ jobs:
       - name: Cache build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-build
+          key: release-build-${{ matrix.arch }}
 
-      - name: Install additional dependencies
+      - name: Build binary and create archive
         run: |
-          # Install cargo-vendor-filterer for creating vendor archives
-          cargo install cargo-vendor-filterer --locked
-
-      - name: Build binaries and create archives
-        run: |
-          # Build release binaries
           just build
-          
-          # Create binary archives (existing functionality)
           just archive
-          
-          # Create source and vendor archives for distribution
-          cargo xtask package
         env:
           CARGO_PROFILE_RELEASE_LTO: true
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
 
+      - name: Upload binary archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: bcvk-binary-${{ matrix.arch }}
+          path: |
+            target/bcvk-${{ matrix.arch }}-unknown-linux-gnu.tar.gz
+            target/bcvk-${{ matrix.arch }}-unknown-linux-gnu.tar.gz.sha256
+
+  package-source:
+    name: Package source
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.tag_name }}
+
+      - name: Install dependencies
+        run: sudo apt update && sudo apt install -y zstd
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-vendor-filterer
+        run: cargo install cargo-vendor-filterer --locked
+
+      - name: Create source and vendor archives
+        run: cargo xtask package
+
+      - name: Upload source archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: bcvk-source-archives
+          path: target/bcvk-*.tar.zstd
+
+  publish:
+    name: Create release
+    needs: [prepare, build-binaries, package-source]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bcvk-*
+          path: target
+          merge-multiple: true
+
       - name: Create release
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          VERSION="${{ steps.extract_version.outputs.version }}"
-          TAG_NAME="${{ steps.extract_version.outputs.TAG_NAME }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          TAG_NAME="${{ needs.prepare.outputs.tag_name }}"
           PRERELEASE=""
           if [[ "$VERSION" == *"-"* ]]; then
             PRERELEASE="--prerelease"
           fi
-          
+
           gh release create "$TAG_NAME" \
             --draft \
             --title "Release $TAG_NAME" \
             --notes "Release $TAG_NAME
-          
+
           ## Installation
-          
-          Download the appropriate binary for your platform from the assets below.
-          
+
+          Download the binary matching your platform from the assets below.
+
           ### Linux x86_64 (glibc)
           \`\`\`bash
           curl -LO https://github.com/${{ github.repository }}/releases/download/$TAG_NAME/bcvk-x86_64-unknown-linux-gnu.tar.gz
           tar xzf bcvk-x86_64-unknown-linux-gnu.tar.gz
           sudo mv bcvk-x86_64-unknown-linux-gnu /usr/local/bin/bcvk
           \`\`\`
-          
-          
+
+          ### Linux aarch64 (glibc)
+          \`\`\`bash
+          curl -LO https://github.com/${{ github.repository }}/releases/download/$TAG_NAME/bcvk-aarch64-unknown-linux-gnu.tar.gz
+          tar xzf bcvk-aarch64-unknown-linux-gnu.tar.gz
+          sudo mv bcvk-aarch64-unknown-linux-gnu /usr/local/bin/bcvk
+          \`\`\`
+
           ## Checksums
-          
+
           Verify the integrity of your download with the provided SHA256 checksums.
           " \
           $PRERELEASE
@@ -142,16 +202,10 @@ jobs:
       - name: Upload to release
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           cd target
-          # Upload binary archives and checksums
-          for file in bcvk-*.tar.gz bcvk-*.tar.gz.sha256; do
-            echo "Uploading binary archive: $file"
-            gh release upload "${{ steps.extract_version.outputs.TAG_NAME }}" "$file" --clobber
-          done
-          
-          # Upload source and vendor archives
-          for file in bcvk-*.tar.zstd; do
-            echo "Uploading source archive: $file"
-            gh release upload "${{ steps.extract_version.outputs.TAG_NAME }}" "$file" --clobber
+          for file in bcvk-*.tar.gz bcvk-*.tar.gz.sha256 bcvk-*.tar.zstd; do
+            echo "Uploading release artifact: $file"
+            gh release upload "${{ needs.prepare.outputs.tag_name }}" "$file" --clobber
           done
