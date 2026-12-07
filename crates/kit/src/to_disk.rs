@@ -77,10 +77,12 @@ use std::io::IsTerminal;
 
 use crate::cache_metadata::DiskImageMetadata;
 use crate::install_options::InstallOptions;
-use crate::run_ephemeral::{run_detached, CommonVmOpts, RunEphemeralOpts};
+use crate::run_ephemeral::{
+    copy_unit_file, copy_wants_dir, run_detached, CommonVmOpts, RunEphemeralOpts,
+};
 use crate::run_ephemeral_ssh::wait_for_ssh_ready;
 use crate::{images, ssh, utils};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, ValueEnum};
 use color_eyre::eyre::{eyre, Context};
 use color_eyre::Result;
@@ -152,6 +154,15 @@ pub struct ToDiskAdditionalOpts {
     /// read-only /boot (similar to osbuild sandbox environments).
     #[clap(long = "bootc-install-podman-arg")]
     pub bootc_install_podman_args: Vec<String>,
+
+    /// Directory with systemd units to inject into the installer VM (expects
+    /// system/ subdirectory with .service, .mount or .target units, like
+    /// `ephemeral run --systemd-units`).  Units linked in
+    /// system/default.target.wants/ are started during the install; units that
+    /// change the sshd configuration need `Before=sshd.service`.  They only
+    /// affect the installer VM, not the installed disk.
+    #[clap(long = "systemd-units")]
+    pub systemd_units_dir: Option<Utf8PathBuf>,
 }
 
 /// Configuration options for installing a bootc container image to disk
@@ -390,6 +401,44 @@ EOF
     }
 }
 
+/// Copy the user's `--systemd-units` directory into the installer VM's units directory.
+///
+/// Uses the layout of `ephemeral run --systemd-units`, whose injection code
+/// then copies the units into the VM.  Since the installer boots
+/// bcvk-to-disk.target and never reaches default.target, `default.target.wants/`
+/// is copied as `bcvk-to-disk.target.wants/`.
+fn copy_user_units(src: &Utf8Path, dest_system: &Utf8Path) -> Result<()> {
+    let src_system = src.join("system");
+    if !src_system.is_dir() {
+        return Err(eyre!(
+            "--systemd-units: {src_system} is not a directory (expects system/ subdirectory)"
+        ));
+    }
+
+    for entry in src_system
+        .read_dir_utf8()
+        .with_context(|| format!("Reading {src_system}"))?
+    {
+        let entry = entry.with_context(|| format!("Reading {src_system}"))?;
+        let name = entry.file_name();
+        if entry.path().is_dir() {
+            if !name.ends_with(".wants") {
+                continue;
+            }
+            let dest_name = if name == "default.target.wants" {
+                "bcvk-to-disk.target.wants"
+            } else {
+                name
+            };
+            copy_wants_dir(entry.path(), &dest_system.join(dest_name))?;
+        } else if entry.path().is_file() || entry.path().is_symlink() {
+            // Unit types are filtered by the ephemeral injection code
+            copy_unit_file(entry.path(), &dest_system.join(name))?;
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of a `run()` call, indicating whether a disk was created fresh
 /// or reused from cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,9 +585,16 @@ pub fn run(mut opts: ToDiskOpts) -> Result<RunOutcome> {
     // bcvk-to-disk.target starts only what the install needs:
     // basic.target, network-online + sshd (the host drives
     // the install over SSH), and remote-fs (virtiofs host-storage mounts).
+    //
+    // User units from --systemd-units are copied alongside it.
     let units_dir = TempDir::new()?;
-    let units_system_dir = units_dir.path().join("system");
+    let units_system_dir = Utf8Path::from_path(units_dir.path())
+        .ok_or_else(|| eyre!("Non-UTF-8 temporary directory path"))?
+        .join("system");
     std::fs::create_dir_all(&units_system_dir)?;
+    if let Some(ref dir) = opts.additional.systemd_units_dir {
+        copy_user_units(dir, &units_system_dir)?;
+    }
     std::fs::write(
         units_system_dir.join("bcvk-to-disk.target"),
         include_str!("units/bcvk-to-disk.target"),
@@ -747,5 +803,59 @@ mod tests {
             opts.additional.bootc_install_podman_args,
             ["--read-only", "--env=FOO=bar"]
         );
+    }
+
+    #[test]
+    fn test_copy_user_units() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let src = TempDir::new()?;
+        let src = Utf8Path::from_path(src.path()).unwrap();
+        let dest = TempDir::new()?;
+        let dest = Utf8Path::from_path(dest.path()).unwrap();
+
+        // The system/ subdirectory is required
+        assert!(copy_user_units(src, dest).is_err());
+
+        let sys = src.join("system");
+        std::fs::create_dir_all(sys.join("default.target.wants"))?;
+        std::fs::create_dir_all(sys.join("multi-user.target.wants"))?;
+        std::fs::create_dir_all(sys.join("not-wants"))?;
+        std::fs::write(sys.join("a.service"), "[Unit]\n")?;
+        symlink("/dev/null", sys.join("masked.service"))?;
+        symlink("../a.service", sys.join("default.target.wants/a.service"))?;
+        symlink(
+            "/usr/lib/systemd/system/image.service",
+            sys.join("default.target.wants/image.service"),
+        )?;
+        symlink(
+            "../a.service",
+            sys.join("multi-user.target.wants/a.service"),
+        )?;
+
+        copy_user_units(src, dest)?;
+
+        assert_eq!(std::fs::read_to_string(dest.join("a.service"))?, "[Unit]\n");
+        assert_eq!(
+            std::fs::read_link(dest.join("masked.service"))?,
+            Utf8Path::new("/dev/null")
+        );
+        // default.target is never reached, so its wants go to bcvk-to-disk.target
+        assert!(!dest.join("default.target.wants").exists());
+        let wants = dest.join("bcvk-to-disk.target.wants");
+        assert_eq!(
+            std::fs::read_link(wants.join("a.service"))?,
+            Utf8Path::new("../a.service")
+        );
+        assert_eq!(
+            std::fs::read_link(wants.join("image.service"))?,
+            Utf8Path::new("/usr/lib/systemd/system/image.service")
+        );
+        assert_eq!(
+            std::fs::read_link(dest.join("multi-user.target.wants/a.service"))?,
+            Utf8Path::new("../a.service")
+        );
+        assert!(!dest.join("not-wants").exists());
+        Ok(())
     }
 }
