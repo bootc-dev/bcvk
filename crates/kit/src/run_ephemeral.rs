@@ -532,7 +532,7 @@ pub struct RunEphemeralOpts {
 
     #[clap(
         long = "systemd-units",
-        help = "Directory with systemd units to inject (expects system/ subdirectory)"
+        help = "Directory with systemd units to inject (expects system/ subdirectory with .service, .mount or .target units; *.wants/ symlinks and masks are preserved)"
     )]
     pub systemd_units_dir: Option<String>,
 
@@ -1143,70 +1143,91 @@ pub(crate) fn process_disk_files(
     Ok(processed_disks)
 }
 
-/// Copy systemd units from /run/systemd-units/system/ to container image /etc/systemd/system/.
-/// Auto-enables .mount units in remote-fs.target.wants/, preserves default.target.wants/ symlinks.
-fn inject_systemd_units() -> Result<()> {
+/// Remove `path` if it exists, so a symlink can be created in its place.
+fn remove_if_exists(path: &Utf8Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("Removing {path}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Copy a systemd unit file, keeping a mask (symlink to /dev/null) as a mask.
+pub(crate) fn copy_unit_file(src: &Utf8Path, dest: &Utf8Path) -> Result<()> {
+    if std::fs::read_link(src).is_ok_and(|t| t == Utf8Path::new("/dev/null")) {
+        remove_if_exists(dest)?;
+        std::os::unix::fs::symlink("/dev/null", dest)
+    } else {
+        std::fs::copy(src, dest).map(|_| ())
+    }
+    .with_context(|| format!("Copying systemd unit {src}"))
+}
+
+/// Copy a `<unit>.wants/` directory, preserving symlinks.
+pub(crate) fn copy_wants_dir(src: &Utf8Path, dest: &Utf8Path) -> Result<()> {
+    std::fs::create_dir_all(dest).with_context(|| format!("Creating {dest}"))?;
+    for entry in src
+        .read_dir_utf8()
+        .with_context(|| format!("Reading {src}"))?
+    {
+        let entry = entry.with_context(|| format!("Reading {src}"))?;
+        let path = entry.path();
+        let target_path = dest.join(entry.file_name());
+        if path.is_symlink() {
+            let link_target =
+                std::fs::read_link(path).with_context(|| format!("Reading link {path}"))?;
+            remove_if_exists(&target_path)?;
+            std::os::unix::fs::symlink(link_target, &target_path)
+                .with_context(|| format!("Creating {target_path}"))?;
+        } else if path.is_file() {
+            std::fs::copy(path, &target_path).with_context(|| format!("Copying {path}"))?;
+        } else {
+            continue;
+        }
+        debug!("Copied systemd wants link: {target_path}");
+    }
+    Ok(())
+}
+
+/// Copy systemd units from `source_units` (the `system/` directory of
+/// `--systemd-units`) to `target_units` (`/etc/systemd/system` of the image).
+/// Auto-enables .mount units in remote-fs.target.wants/, preserves `*.wants/`
+/// symlinks and masks.
+fn inject_systemd_units(source_units: &Utf8Path, target_units: &Utf8Path) -> Result<()> {
     use std::fs;
 
-    debug!("Injecting systemd units from /run/systemd-units");
+    debug!("Injecting systemd units from {source_units}");
 
-    let source_units = Utf8Path::new("/run/systemd-units/system");
     if !source_units.exists() {
         debug!("No systemd units to inject at {}", source_units);
         return Ok(());
     }
-    let target_units = "/run/source-image/etc/systemd/system";
 
     // Create target directories
     fs::create_dir_all(target_units)?;
-    fs::create_dir_all(&format!("{}/default.target.wants", target_units))?;
-    fs::create_dir_all(&format!("{}/remote-fs.target.wants", target_units))?;
+    fs::create_dir_all(target_units.join("remote-fs.target.wants"))?;
 
-    // Copy all .service, .mount and .target files
-    for entry in fs::read_dir(source_units)? {
+    // Copy all .service, .mount and .target files, and all .wants directories
+    for entry in source_units.read_dir_utf8()? {
         let entry = entry?;
         let path = entry.path();
-        let extension = path.extension().map(|ext| ext.to_string_lossy());
-        if matches!(
-            extension.as_deref(),
-            Some("service") | Some("mount") | Some("target")
-        ) {
-            let filename = path.file_name().unwrap().to_string_lossy();
-            let target_path = format!("{}/{}", target_units, filename);
-            fs::copy(&path, &target_path)?;
+        let filename = entry.file_name();
+        if filename.ends_with(".wants") && path.is_dir() {
+            copy_wants_dir(path, &target_units.join(filename))?;
+            continue;
+        }
+        let extension = path.extension();
+        if matches!(extension, Some("service") | Some("mount") | Some("target")) {
+            copy_unit_file(path, &target_units.join(filename))?;
             debug!("Copied systemd unit: {}", filename);
 
             // Create symlinks for mount units to enable them
-            if extension.as_deref() == Some("mount") {
-                let wants_dir = format!("{}/remote-fs.target.wants", target_units);
-                let symlink_path = format!("{}/{}", wants_dir, filename);
+            if extension == Some("mount") {
+                let symlink_path = target_units.join("remote-fs.target.wants").join(filename);
                 let relative_target = format!("../{}", filename);
                 std::os::unix::fs::symlink(&relative_target, &symlink_path).ok();
                 debug!("Enabled mount unit: {}", filename);
-            }
-        }
-    }
-
-    // Copy wants directory if it exists
-    let source_wants = "/run/systemd-units/system/default.target.wants";
-    let target_wants = &format!("{}/default.target.wants", target_units);
-
-    if Utf8Path::new(source_wants).exists() {
-        for entry in fs::read_dir(source_wants)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_symlink() || path.is_file() {
-                let filename = path.file_name().unwrap().to_string_lossy();
-                let target_path = format!("{}/{}", target_wants, filename);
-
-                if path.is_symlink() {
-                    let link_target = fs::read_link(&path)?;
-                    let _ = fs::remove_file(&target_path); // Remove if exists
-                    std::os::unix::fs::symlink(link_target, &target_path)?;
-                } else {
-                    fs::copy(&path, &target_path)?;
-                }
-                debug!("Copied systemd wants link: {}", filename);
             }
         }
     }
@@ -1739,7 +1760,10 @@ StandardOutput=file:/dev/virtio-ports/executestatus
     }
 
     // Copy systemd units if provided (for --systemd-units-dir option)
-    inject_systemd_units()?;
+    inject_systemd_units(
+        Utf8Path::new("/run/systemd-units/system"),
+        Utf8Path::new("/run/source-image/etc/systemd/system"),
+    )?;
 
     // Prepare main virtiofsd config for the source image (will be spawned by QEMU)
     let mut main_virtiofsd_config = qemu::VirtiofsConfig::default();
@@ -2263,6 +2287,58 @@ Options=
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_inject_systemd_units() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let src = tempfile::TempDir::new()?;
+        let src = Utf8Path::from_path(src.path()).unwrap();
+        let dest = tempfile::TempDir::new()?;
+        let dest = Utf8Path::from_path(dest.path())
+            .unwrap()
+            .join("etc/systemd/system");
+
+        // A missing source directory is not an error
+        inject_systemd_units(&src.join("missing"), &dest)?;
+        assert!(!dest.exists());
+
+        std::fs::create_dir_all(src.join("default.target.wants"))?;
+        std::fs::create_dir_all(src.join("multi-user.target.wants"))?;
+        std::fs::write(src.join("a.service"), "[Unit]\n")?;
+        std::fs::write(src.join("b.mount"), "[Mount]\n")?;
+        std::fs::write(src.join("c.timer"), "[Timer]\n")?;
+        symlink("/dev/null", src.join("masked.service"))?;
+        symlink("../a.service", src.join("default.target.wants/a.service"))?;
+        symlink(
+            "../a.service",
+            src.join("multi-user.target.wants/a.service"),
+        )?;
+
+        inject_systemd_units(src, &dest)?;
+
+        assert_eq!(std::fs::read_to_string(dest.join("a.service"))?, "[Unit]\n");
+        assert_eq!(std::fs::read_to_string(dest.join("b.mount"))?, "[Mount]\n");
+        assert!(!dest.join("c.timer").exists());
+        assert_eq!(
+            std::fs::read_link(dest.join("masked.service"))?,
+            Utf8Path::new("/dev/null")
+        );
+        for link in [
+            "default.target.wants/a.service",
+            "multi-user.target.wants/a.service",
+        ] {
+            assert_eq!(
+                std::fs::read_link(dest.join(link))?,
+                Utf8Path::new("../a.service")
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(dest.join("remote-fs.target.wants/b.mount"))?,
+            Utf8Path::new("../b.mount")
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_is_zstd_efi_zboot() -> Result<()> {

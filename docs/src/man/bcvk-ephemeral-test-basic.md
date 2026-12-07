@@ -147,7 +147,7 @@ and print an error on stderr.
 
 **--systemd-units**=*SYSTEMD_UNITS_DIR*
 
-    Directory with systemd units to inject (expects system/ subdirectory)
+    Directory with systemd units to inject (expects system/ subdirectory with .service, .mount or .target units; *.wants/ symlinks and masks are preserved)
 
 **--bind-storage-ro**
 
