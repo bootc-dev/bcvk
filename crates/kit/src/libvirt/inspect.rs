@@ -51,6 +51,12 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtInspectOpt
             if let Some(ref disk_path) = vm.disk_path {
                 println!("disk_path: {}", disk_path);
             }
+            if !vm.extra_disks.is_empty() {
+                println!("extra_disks:");
+                for extra_disk in &vm.extra_disks {
+                    println!("  - {}", extra_disk);
+                }
+            }
         }
         OutputFormat::Json => {
             println!(

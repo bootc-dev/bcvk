@@ -188,6 +188,55 @@ fn create_base_disk(
     }
 }
 
+/// Remove a volume from the default pool if it exists
+///
+/// This handles both a volume libvirt tracks and a file in the pool
+/// directory it doesn't know about; a missing volume is not an error.
+pub(super) fn remove_volume_if_exists(
+    vol_path: &Utf8Path,
+    connect_uri: Option<&str>,
+) -> Result<()> {
+    let vol_name = vol_path
+        .file_name()
+        .ok_or_else(|| eyre!("Volume path has no file name: {vol_path}"))?;
+
+    // Refresh the storage pool so libvirt knows about all files
+    let mut refresh_cmd = super::run::virsh_command(connect_uri)?;
+    refresh_cmd.args(&["pool-refresh", "default"]);
+    let _ = refresh_cmd.output(); // Ignore errors, pool might not exist yet
+
+    let mut cmd = super::run::virsh_command(connect_uri)?;
+    cmd.args(&["vol-delete", "--pool", "default", vol_name]);
+
+    let output = cmd
+        .output()
+        .with_context(|| "Failed to run virsh vol-delete")?;
+
+    if output.status.success() {
+        info!("Deleted disk volume: {}", vol_name);
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // If volume doesn't exist, that's fine - we'll create it
+        // Only error if it exists but we can't delete it (e.g., in use)
+        if !stderr.contains("Storage volume not found") && !stderr.contains("no storage vol") {
+            return Err(color_eyre::eyre::eyre!(
+                "Failed to delete existing volume '{}': {}",
+                vol_name,
+                stderr
+            ));
+        }
+        debug!("Volume {} doesn't exist in pool, will create it", vol_name);
+    }
+
+    // Also remove the file if it exists but wasn't tracked by libvirt
+    if vol_path.exists() {
+        debug!("Removing untracked disk file: {:?}", vol_path);
+        fs::remove_file(vol_path)
+            .with_context(|| format!("Failed to remove disk file: {:?}", vol_path))?;
+    }
+    Ok(())
+}
+
 /// Clone a base disk to create a VM-specific disk
 ///
 /// Uses predictable disk name: `{vm_name}.qcow2`
@@ -203,45 +252,7 @@ pub fn clone_from_base(
     let vm_disk_name = format!("{}.qcow2", vm_name);
     let vm_disk_path = pool_path.join(&vm_disk_name);
 
-    // Refresh the storage pool so libvirt knows about all files
-    let mut refresh_cmd = super::run::virsh_command(connect_uri)?;
-    refresh_cmd.args(&["pool-refresh", "default"]);
-    let _ = refresh_cmd.output(); // Ignore errors, pool might not exist yet
-
-    // Try to delete the volume if it exists (either as a file or in libvirt's view)
-    // This handles both cases: file exists but not tracked, or tracked by libvirt
-    let mut cmd = super::run::virsh_command(connect_uri)?;
-    cmd.args(&["vol-delete", "--pool", "default", &vm_disk_name]);
-
-    let output = cmd
-        .output()
-        .with_context(|| "Failed to run virsh vol-delete")?;
-
-    if output.status.success() {
-        info!("Deleted existing disk volume: {}", vm_disk_name);
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // If volume doesn't exist, that's fine - we'll create it
-        // Only error if it exists but we can't delete it (e.g., in use)
-        if !stderr.contains("Storage volume not found") && !stderr.contains("no storage vol") {
-            return Err(color_eyre::eyre::eyre!(
-                "Failed to delete existing volume '{}': {}",
-                vm_disk_name,
-                stderr
-            ));
-        }
-        debug!(
-            "Volume {} doesn't exist in pool, will create it",
-            vm_disk_name
-        );
-    }
-
-    // Also remove the file if it exists but wasn't tracked by libvirt
-    if vm_disk_path.exists() {
-        debug!("Removing untracked disk file: {:?}", vm_disk_path);
-        fs::remove_file(&vm_disk_path)
-            .with_context(|| format!("Failed to remove disk file: {:?}", vm_disk_path))?;
-    }
+    remove_volume_if_exists(&vm_disk_path, connect_uri)?;
 
     debug!(
         "Creating VM disk with backing file: {:?} -> {:?}",

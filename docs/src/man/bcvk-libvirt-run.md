@@ -49,6 +49,10 @@ Run a bootable container as a persistent VM
 
     Default: 20G
 
+**--extra-disk**=*SIZE*
+
+    Attach a blank disk of SIZE (e.g. 2G); repeat for more disks
+
 **--filesystem**=*FILESYSTEM*
 
     Root filesystem type (e.g. ext4, xfs, btrfs)
@@ -193,6 +197,12 @@ Create a VM with port forwarding:
 Create a VM with volume mount:
 
     bcvk libvirt run --name devvm --volume /home/user/code:/workspace quay.io/fedora/fedora-bootc:42
+
+Create a VM with two blank disks, e.g. for a separate /var or /boot.
+They appear in the guest as /dev/vdb and /dev/vdc, and as
+/dev/disk/by-id/virtio-bcvk-extra-0 and virtio-bcvk-extra-1:
+
+    bcvk libvirt run --name storage-test --extra-disk 2G --extra-disk 1G quay.io/centos-bootc/centos-bootc:stream10
 
 Create a VM and automatically SSH into it:
 
