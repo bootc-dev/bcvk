@@ -1371,3 +1371,200 @@ fn test_libvirt_rm_all_managed_save_domain() -> TestResult {
     Ok(())
 }
 integration_test!(test_libvirt_rm_all_managed_save_domain);
+
+/// Return the (source file, serial) of each `--extra-disk` disk in a domain's XML, in order
+///
+/// bcvk records their serials in its `bootc:extra-disk-serials` metadata.
+fn extra_disks_in_domain_xml(domain_name: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let sh = shell()?;
+    let xml = cmd!(sh, "virsh dumpxml {domain_name}").read()?;
+    let dom = parse_xml_dom(&xml).map_err(|e| anyhow::anyhow!("parsing domain XML: {e}"))?;
+    let serials = dom
+        .find("bootc:extra-disk-serials")
+        .ok_or_else(|| anyhow::anyhow!("no bootc:extra-disk-serials in domain XML"))?;
+    let devices = dom
+        .find("devices")
+        .ok_or_else(|| anyhow::anyhow!("no devices in domain XML"))?;
+    serials
+        .text_content()
+        .split(',')
+        .map(|serial| {
+            devices
+                .children
+                .iter()
+                .filter(|n| n.name == "disk")
+                .find(|disk| {
+                    disk.find("serial")
+                        .is_some_and(|s| s.text_content() == serial)
+                })
+                .and_then(|disk| disk.find("source")?.attributes.get("file").cloned())
+                .map(|source| (source, serial.to_owned()))
+                .ok_or_else(|| anyhow::anyhow!("no disk with serial {serial} in domain XML"))
+        })
+        .collect()
+}
+
+/// Test `--extra-disk`: blank disks with the given or default serials, usable
+/// in the guest by those, and removed with the VM by `libvirt rm`
+fn test_libvirt_run_extra_disks() -> TestResult {
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let test_image = get_test_image();
+    let label = LIBVIRT_INTEGRATION_TEST_LABEL;
+    let domain_name = format!("test-extra-disks-{}", random_suffix());
+
+    defer! {
+        cleanup_domain(&domain_name);
+    }
+
+    cmd!(
+        sh,
+        "{bck} libvirt run --name {domain_name} --label {label} --filesystem ext4 --extra-disk 2G:var --extra-disk 1G --ssh-wait {test_image}"
+    )
+    .run()?;
+
+    let extra_disks = extra_disks_in_domain_xml(&domain_name)?;
+    let serials: Vec<_> = extra_disks.iter().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(serials, ["var", "bcvk-extra-1"]);
+    for (path, _) in &extra_disks {
+        assert!(
+            path.ends_with(".qcow2") && std::path::Path::new(path).exists(),
+            "extra disk image {path} should exist in the pool"
+        );
+    }
+
+    // The guest sees them by serial, with their sizes. Their /dev/vdX names
+    // depend on the guest's probe order, so they aren't checked.
+    let script = "set -eu
+        for serial in var bcvk-extra-1; do
+            lsblk --bytes --nodeps --noheadings --output SIZE,SERIAL /dev/disk/by-id/virtio-$serial
+        done";
+    let lsblk = cmd!(sh, "{bck} libvirt ssh {domain_name} -- sh -c {script}").read()?;
+    let lsblk: Vec<Vec<&str>> = lsblk
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        lsblk,
+        [["2147483648", "var"], ["1073741824", "bcvk-extra-1"]]
+    );
+
+    // And they're usable by those names
+    let script = "set -eu
+        mkfs.xfs -q /dev/disk/by-id/virtio-var
+        mkdir -p /run/extra
+        mount /dev/disk/by-id/virtio-var /run/extra
+        echo hello > /run/extra/test
+        findmnt -no FSTYPE /run/extra";
+    let fstype = cmd!(sh, "{bck} libvirt ssh {domain_name} -- sh -c {script}").read()?;
+    assert_eq!(fstype.trim(), "xfs");
+
+    // inspect reports them
+    let inspect = cmd!(sh, "{bck} libvirt inspect --format json {domain_name}").read()?;
+    let inspect: serde_json::Value = serde_json::from_str(&inspect)?;
+    let expected_paths: Vec<_> = extra_disks.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(inspect["extra_disks"], serde_json::json!(expected_paths));
+
+    cmd!(sh, "{bck} libvirt rm --force --stop {domain_name}").run()?;
+    for (path, _) in &extra_disks {
+        assert!(
+            !std::path::Path::new(path).exists(),
+            "libvirt rm left {path} behind"
+        );
+    }
+    Ok(())
+}
+integration_test!(test_libvirt_run_extra_disks);
+
+/// Test that a transient VM's extra disks work but leave nothing in the pool
+fn test_libvirt_run_transient_extra_disk() -> TestResult {
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let test_image = get_test_image();
+    let label = LIBVIRT_INTEGRATION_TEST_LABEL;
+    let domain_name = format!("test-transient-extra-disk-{}", random_suffix());
+
+    defer! {
+        cleanup_domain(&domain_name);
+    }
+
+    cmd!(
+        sh,
+        "{bck} libvirt run --name {domain_name} --label {label} --transient --filesystem ext4 --extra-disk 1G:scratch --ssh-wait {test_image}"
+    )
+    .run()?;
+
+    let extra_disks = extra_disks_in_domain_xml(&domain_name)?;
+    assert_eq!(extra_disks.len(), 1);
+    let (path, serial) = &extra_disks[0];
+    assert_eq!(serial, "scratch");
+    assert!(
+        !std::path::Path::new(path).exists(),
+        "transient VM's extra disk {path} should already be gone from the pool"
+    );
+
+    // The running VM still has it
+    let script = "set -eu
+        disk=/dev/disk/by-id/virtio-scratch
+        echo bcvk-test | dd of=$disk oflag=direct,sync bs=512 conv=sync status=none
+        dd if=$disk iflag=direct bs=512 count=1 status=none | head -n1";
+    let read_back = cmd!(sh, "{bck} libvirt ssh {domain_name} -- sh -c {script}").read()?;
+    assert_eq!(read_back.trim(), "bcvk-test");
+    Ok(())
+}
+integration_test!(test_libvirt_run_transient_extra_disk);
+
+/// Test that a VM that fails to start keeps its extra disks, so that it can
+/// be started later, and that `libvirt rm` then removes them
+fn test_libvirt_run_extra_disk_start_failure() -> TestResult {
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let test_image = get_test_image();
+    let label = LIBVIRT_INTEGRATION_TEST_LABEL;
+    let domain_name = format!("test-extra-disk-start-{}", random_suffix());
+
+    defer! {
+        cleanup_domain(&domain_name);
+    }
+
+    // Hold a port that the VM forwards, so that QEMU fails to start
+    let listener = std::net::TcpListener::bind("0.0.0.0:0")?;
+    let port = listener.local_addr()?.port().to_string();
+    let port_mapping = format!("{port}:80");
+    let result = cmd!(
+        sh,
+        "{bck} libvirt run --name {domain_name} --label {label} --filesystem ext4 --port {port_mapping} --extra-disk 1G:data {test_image}"
+    )
+    .run();
+    assert!(
+        result.is_err(),
+        "libvirt run should fail to start the VM while port {port} is taken"
+    );
+
+    let list = cmd!(sh, "virsh list --all --name").read()?;
+    assert!(
+        list.lines().any(|l| l.trim() == domain_name),
+        "the VM should stay defined after failing to start"
+    );
+    let extra_disks = extra_disks_in_domain_xml(&domain_name)?;
+    assert_eq!(extra_disks.len(), 1);
+    let (path, serial) = &extra_disks[0];
+    assert_eq!(serial, "data");
+    assert!(
+        std::path::Path::new(path).exists(),
+        "the VM's extra disk {path} should be kept"
+    );
+
+    drop(listener);
+    cmd!(sh, "{bck} libvirt start {domain_name}").run()?;
+    let state = cmd!(sh, "virsh domstate {domain_name}").read()?;
+    assert_eq!(state.trim(), "running");
+
+    cmd!(sh, "{bck} libvirt rm --force --stop {domain_name}").run()?;
+    assert!(
+        !std::path::Path::new(path).exists(),
+        "libvirt rm left {path} behind"
+    );
+    Ok(())
+}
+integration_test!(test_libvirt_run_extra_disk_start_failure);
