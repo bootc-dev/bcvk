@@ -540,9 +540,28 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
     // Phase 3: Create libvirt domain
     println!("Creating libvirt domain...");
 
-    // Create the domain directly (simpler than using libvirt/create for files)
+    // Define the domain, or create a transient one, which also starts it
+    // (simpler than using libvirt/create for files)
     create_libvirt_domain_from_disk(&vm_name, &disk_path, &image_digest, &opts, global_opts)
         .with_context(|| "Failed to create libvirt domain")?;
+
+    if !opts.transient {
+        // A domain that fails to start stays defined with all of its disks,
+        // to start again once the problem is fixed, or to remove with
+        // `libvirt rm`.
+        run_virsh_cmd(
+            connect_uri,
+            &["start", &vm_name],
+            "Failed to start libvirt domain",
+        )
+        .with_context(|| {
+            format!(
+                "VM '{vm_name}' was created but failed to start; start it with \
+                 `bcvk libvirt start {vm_name}` once fixed, or remove it with \
+                 `bcvk libvirt rm {vm_name}`"
+            )
+        })?;
+    }
 
     // VM is now managed by libvirt, no need to track separately
 
@@ -1148,6 +1167,9 @@ fn check_ignition_support(image: &str) -> Result<bool> {
 }
 
 /// Create a libvirt domain directly from a disk image file
+///
+/// A persistent domain is only defined, not started; a transient one is
+/// created and started.
 fn create_libvirt_domain_from_disk(
     domain_name: &str,
     disk_path: &Utf8Path,
@@ -1651,16 +1673,11 @@ fn create_libvirt_domain_from_disk(
             "Failed to create transient libvirt domain",
         )?;
     } else {
-        // Define and start the domain (persistent)
+        // Define the domain (persistent); the caller starts it
         run_virsh_cmd(
             connect_uri,
             &["define", &xml_path],
             "Failed to define libvirt domain",
-        )?;
-        run_virsh_cmd(
-            connect_uri,
-            &["start", domain_name],
-            "Failed to start libvirt domain",
         )?;
     }
 
