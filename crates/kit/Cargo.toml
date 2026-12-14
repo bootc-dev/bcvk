@@ -34,7 +34,7 @@ rand = { workspace = true }
 cfg-if = { workspace = true }
 indoc = "2.0.6"
 regex = "1.10"
-itertools = "0.15.0"
+itertools = "0.16.0"
 camino = "1.1.12"
 comfy-table = "8.0"
 strum = { version = "0.28", features = ["derive"] }
