@@ -328,11 +328,16 @@ impl EphemeralInterface {
         // These are fixed conventions in bcvk's SSH setup.
         // The key path is inside the container (under the tmproot bind mount).
         let key_path = format!("/run/tmproot{}/ssh", crate::CONTAINER_STATEDIR);
+        let user = crate::ssh::ssh_user_for_container(&container_id).map_err(|e| {
+            EphemeralError::PodmanError {
+                message: e.to_string(),
+            }
+        })?;
 
         Ok(GetSshConnectionInfoReply {
             container_id,
             key_path,
-            user: "root".to_string(),
+            user,
             host: "127.0.0.1".to_string(),
             port: 2222,
         })
