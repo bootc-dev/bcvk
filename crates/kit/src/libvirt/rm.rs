@@ -101,8 +101,8 @@ fn remove_vm_impl(
         }
     }
 
-    // Remove disk manually if it exists (unmanaged storage)
-    if let Some(ref disk_path) = domain_info.disk_path {
+    // Remove disks manually if they exist (unmanaged storage)
+    for disk_path in domain_info.disk_paths() {
         if std::path::Path::new(disk_path).exists() {
             std::fs::remove_file(disk_path)
                 .with_context(|| format!("Failed to remove disk file: {}", disk_path))?;
@@ -245,7 +245,7 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, opts: LibvirtRmOpts) ->
         if let Some(ref image) = domain_info.image {
             println!("  Image: {}", image);
         }
-        if let Some(ref disk_path) = domain_info.disk_path {
+        for disk_path in domain_info.disk_paths() {
             println!("  Disk: {}", disk_path);
         }
         println!("  Status: {}", domain_info.status_string());

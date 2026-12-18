@@ -8,6 +8,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, ValueEnum};
 use color_eyre::eyre::{self, eyre};
 use color_eyre::{eyre::Context, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::str::FromStr;
@@ -17,7 +18,8 @@ use crate::common_opts::MemoryOpts;
 use crate::domain_list::DomainLister;
 use crate::install_options::InstallOptions;
 use crate::libvirt::domain::VirtiofsFilesystem;
-use crate::utils::parse_memory_to_mb;
+use crate::run_ephemeral::IGNITION_SERIAL_NAME;
+use crate::utils::{parse_memory_to_mb, parse_size};
 use crate::xml_utils;
 
 /// SSH wait timeout in seconds
@@ -25,6 +27,12 @@ const SSH_WAIT_TIMEOUT_SECONDS: u64 = 180;
 
 /// Transport type for updating from host container storage
 const UPDATE_FROM_HOST_TRANSPORT: &str = "containers-storage";
+
+/// Most bytes a virtio-blk serial holds (`VIRTIO_BLK_ID_BYTES` in the virtio spec)
+const VIRTIO_BLK_ID_BYTES: usize = 20;
+
+/// Serial prefix of an `--extra-disk` given no NAME: the Nth one (from 0) is `bcvk-extra-N`
+const EXTRA_DISK_DEFAULT_SERIAL_PREFIX: &str = "bcvk-extra-";
 
 /// Create a virsh command with optional connection URI
 pub(super) fn virsh_command(connect_uri: Option<&str>) -> Result<super::virsh::VirshCommand> {
@@ -197,6 +205,96 @@ impl BindMount {
     }
 }
 
+/// A blank disk to attach, from `--extra-disk SIZE[:NAME]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraDisk {
+    /// Size in bytes
+    size: u64,
+    /// The disk's virtio-blk serial, if given
+    name: Option<String>,
+}
+
+impl FromStr for ExtraDisk {
+    type Err = color_eyre::Report;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (size, name) = match s.split_once(':') {
+            Some((size, name)) => (size, Some(name)),
+            None => (s, None),
+        };
+        let bytes = parse_size(size)
+            .map_err(|e| eyre!("Invalid disk size '{size}' ({e}); expected e.g. 2G or 512M"))?;
+        eyre::ensure!(
+            bytes > 0,
+            "Invalid disk size '{size}': must be greater than zero"
+        );
+        if let Some(name) = name {
+            validate_extra_disk_name(name)?;
+        }
+        Ok(Self {
+            size: bytes,
+            name: name.map(ToOwned::to_owned),
+        })
+    }
+}
+
+/// Check that an `--extra-disk` NAME works as a virtio-blk serial, and as
+/// the guest's `/dev/disk/by-id/virtio-NAME`
+fn validate_extra_disk_name(name: &str) -> Result<()> {
+    eyre::ensure!(
+        !name.is_empty(),
+        "Invalid extra disk name: must not be empty"
+    );
+    eyre::ensure!(
+        name.len() <= VIRTIO_BLK_ID_BYTES,
+        "Invalid extra disk name '{name}': longer than {VIRTIO_BLK_ID_BYTES} bytes, \
+         the most a virtio-blk serial holds"
+    );
+    // A conservative set that udev keeps as is in the by-id name. It must not
+    // include EXTRA_DISK_SERIALS_SEPARATOR either.
+    eyre::ensure!(
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+        "Invalid extra disk name '{name}': only ASCII letters, digits, '-', '_' and '.' are allowed"
+    );
+    eyre::ensure!(
+        name != IGNITION_SERIAL_NAME,
+        "Invalid extra disk name '{name}': reserved for the Ignition config disk"
+    );
+    Ok(())
+}
+
+/// The serials of the `--extra-disk` disks in order: their NAME or `bcvk-extra-N`
+///
+/// The guest finds each disk at `/dev/disk/by-id/virtio-SERIAL`, so they must
+/// be unique.
+fn extra_disk_serials(disks: &[ExtraDisk]) -> Result<Vec<String>> {
+    let serials: Vec<String> = disks
+        .iter()
+        .enumerate()
+        .map(|(idx, disk)| {
+            disk.name
+                .clone()
+                .unwrap_or_else(|| format!("{EXTRA_DISK_DEFAULT_SERIAL_PREFIX}{idx}"))
+        })
+        .collect();
+    for (idx, serial) in serials.iter().enumerate() {
+        if let Some(first) = serials[..idx].iter().position(|s| s == serial) {
+            return Err(eyre!(
+                "Extra disks {first} and {idx} (counting from 0) would both be named '{serial}'; \
+                 names must be unique, and a disk without NAME is named \
+                 {EXTRA_DISK_DEFAULT_SERIAL_PREFIX}N"
+            ));
+        }
+    }
+    Ok(serials)
+}
+
+/// Pool volume name of the VM's `index`th extra disk, next to its `{vm_name}.qcow2`
+fn extra_disk_volume_name(vm_name: &str, index: usize) -> String {
+    format!("{vm_name}_extra-{index}.qcow2")
+}
+
 /// Options for creating and running a bootable container VM
 #[derive(Debug, Parser)]
 pub struct LibvirtRunOpts {
@@ -227,6 +325,16 @@ pub struct LibvirtRunOpts {
     /// Disk size for the VM (e.g. 20G, 10240M, or plain number for bytes)
     #[clap(long, default_value = "20G")]
     pub disk_size: String,
+
+    /// Attach a blank disk of SIZE (e.g. 2G) at /dev/disk/by-id/virtio-<name>; repeatable
+    ///
+    /// NAME, the disk's virtio serial, defaults to bcvk-extra-N for the Nth
+    /// disk (from 0). It has at most 20 ASCII letters, digits, '-', '_' or '.'.
+    /// The disks are sparse qcow2 images in the libvirt storage pool, removed
+    /// with the VM. Use the by-id paths in the guest: its /dev/vdX names
+    /// depend on probe order.
+    #[clap(long = "extra-disk", value_name = "SIZE[:NAME]", action = clap::ArgAction::Append)]
+    pub extra_disks: Vec<ExtraDisk>,
 
     /// Installation options (filesystem, root-size, etc.)
     #[clap(flatten)]
@@ -429,6 +537,8 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
     // Validate labels don't contain commas
     opts.validate_labels()?;
 
+    let extra_disk_serials = extra_disk_serials(&opts.extra_disks)?;
+
     // Validate --log-dir early (before any expensive work).
     if let Some(ref ld) = opts.log_dir {
         if !ld.path.is_absolute() {
@@ -451,27 +561,44 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
     // Generate or validate VM name
     let vm_name = match &opts.name {
         Some(name) => {
-            if existing_domains.contains(name) {
-                if opts.replace {
-                    // Replace mode: remove the existing VM
-                    println!("Replacing existing VM '{}'...", name);
-                    crate::libvirt::rm::remove_vm_forced(
-                        global_opts,
-                        name,
-                        true, // stop if running
-                    )
-                    .with_context(|| format!("Failed to remove existing VM '{}'", name))?;
-                } else {
-                    return Err(color_eyre::eyre::eyre!(
-                        "VM '{}' already exists. Use --replace to replace it.",
-                        name
-                    ));
-                }
+            if existing_domains.contains(name) && !opts.replace {
+                return Err(color_eyre::eyre::eyre!(
+                    "VM '{}' already exists. Use --replace to replace it.",
+                    name
+                ));
             }
             name.clone()
         }
         None => generate_unique_vm_name(&opts.image, &existing_domains),
     };
+
+    // Before removing or creating anything, check that the VM's own disk
+    // images in the pool won't clobber those of another VM
+    let pool_path = get_libvirt_storage_pool_path(connect_uri)?;
+    let boot_disk_path = (!opts.transient)
+        .then(|| pool_path.join(crate::libvirt::base_disks::vm_disk_volume_name(&vm_name)));
+    let extra_disk_paths: Vec<Utf8PathBuf> = (0..opts.extra_disks.len())
+        .map(|idx| pool_path.join(extra_disk_volume_name(&vm_name, idx)))
+        .collect();
+    let in_use = disk_images_in_use(&lister, &existing_domains, &vm_name);
+    check_new_disk_images(
+        boot_disk_path.as_deref(),
+        &extra_disk_paths,
+        &in_use,
+        opts.replace,
+        |path| path.try_exists(),
+    )?;
+
+    if opts.replace && existing_domains.contains(&vm_name) {
+        // Replace mode: remove the existing VM
+        println!("Replacing existing VM '{}'...", vm_name);
+        crate::libvirt::rm::remove_vm_forced(
+            global_opts,
+            &vm_name,
+            true, // stop if running
+        )
+        .with_context(|| format!("Failed to remove existing VM '{}'", vm_name))?;
+    }
 
     println!(
         "Creating libvirt domain '{}' (install source container image: {})",
@@ -537,12 +664,57 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
         cloned_disk
     };
 
+    create_extra_disks(
+        &extra_disk_paths,
+        &opts.extra_disks,
+        opts.replace,
+        connect_uri,
+    )
+    .with_context(|| "Failed to create extra disks")?;
+
     // Phase 3: Create libvirt domain
     println!("Creating libvirt domain...");
 
-    // Create the domain directly (simpler than using libvirt/create for files)
-    create_libvirt_domain_from_disk(&vm_name, &disk_path, &image_digest, &opts, global_opts)
-        .with_context(|| "Failed to create libvirt domain")?;
+    // Define the domain, or create a transient one, which also starts it
+    // (simpler than using libvirt/create for files)
+    let created = create_libvirt_domain_from_disk(
+        &vm_name,
+        &disk_path,
+        &extra_disk_paths,
+        &extra_disk_serials,
+        &image_digest,
+        &opts,
+        global_opts,
+    )
+    .with_context(|| "Failed to create libvirt domain");
+    // Nothing would remove the extra disks if no domain was created. Nor
+    // those of a transient one, which leaves nothing behind for `libvirt rm`
+    // to find, so remove them from the pool now: the running QEMU keeps them
+    // open, and they go away with it.
+    let extra_disks_left = if opts.transient || created.is_err() {
+        remove_extra_disks(&extra_disk_paths, connect_uri)
+    } else {
+        Vec::new()
+    };
+    created?;
+
+    if !opts.transient {
+        // A domain that fails to start stays defined with all of its disks,
+        // to start again once the problem is fixed, or to remove with
+        // `libvirt rm`.
+        run_virsh_cmd(
+            connect_uri,
+            &["start", &vm_name],
+            "Failed to start libvirt domain",
+        )
+        .with_context(|| {
+            format!(
+                "VM '{vm_name}' was created but failed to start; start it with \
+                 `bcvk libvirt start {vm_name}` once fixed, or remove it with \
+                 `bcvk libvirt rm {vm_name}`"
+            )
+        })?;
+    }
 
     // VM is now managed by libvirt, no need to track separately
 
@@ -552,6 +724,20 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
     println!("VM '{}' created successfully!", vm_name);
     println!("  Image: {}", opts.image);
     println!("  Disk: {}", disk_path);
+    for ((path, disk), serial) in extra_disk_paths
+        .iter()
+        .zip(&opts.extra_disks)
+        .zip(&extra_disk_serials)
+    {
+        let size = indicatif::BinaryBytes(disk.size);
+        if !opts.transient {
+            println!("  Extra disk: /dev/disk/by-id/virtio-{serial} ({size}): {path}");
+        } else if extra_disks_left.contains(path) {
+            println!("  Extra disk: /dev/disk/by-id/virtio-{serial} ({size}): {path}, which could not be removed from the pool");
+        } else {
+            println!("  Extra disk: /dev/disk/by-id/virtio-{serial} ({size}; removed from the pool, kept until the VM stops)");
+        }
+    }
     if let Some(ref itype) = opts.itype {
         println!("  Instance Type: {}", itype);
     }
@@ -628,6 +814,143 @@ pub fn run(global_opts: &crate::libvirt::LibvirtOptions, mut opts: LibvirtRunOpt
         println!("\nUse 'bcvk libvirt ssh {}' to connect", vm_name);
         Ok(())
     }
+}
+
+/// Map the disk images of `domains`, other than `vm_name`, to the domain using each
+///
+/// A domain whose XML can't be read (e.g. a transient one that just went
+/// away) is skipped.
+fn disk_images_in_use(
+    lister: &DomainLister,
+    domains: &[String],
+    vm_name: &str,
+) -> HashMap<Utf8PathBuf, String> {
+    let mut in_use = HashMap::new();
+    for domain in domains.iter().filter(|d| *d != vm_name) {
+        match lister.get_domain_xml(domain) {
+            Ok(dom) => {
+                for path in crate::domain_list::disk_source_files(&dom) {
+                    in_use.insert(Utf8PathBuf::from(path), domain.clone());
+                }
+            }
+            Err(e) => debug!("Not checking the disks of domain '{domain}': {e:#}"),
+        }
+    }
+    in_use
+}
+
+/// Check that the VM can create its boot disk image (if not transient) and
+/// extra disk images at these paths
+///
+/// An image another VM uses (`in_use`, see [`disk_images_in_use`]) is an
+/// error even with `replace`: VM names are free-form, so another VM's boot
+/// disk `{name}.qcow2` can have the name of this VM's extra disk, and the other
+/// way around. A leftover extra disk image (e.g. from a VM undefined without
+/// `libvirt rm`) is an error unless `replace` is set. A leftover boot disk
+/// image has always been replaced.
+fn check_new_disk_images(
+    boot_disk: Option<&Utf8Path>,
+    extra_disks: &[Utf8PathBuf],
+    in_use: &HashMap<Utf8PathBuf, String>,
+    replace: bool,
+    exists: impl Fn(&Utf8Path) -> std::io::Result<bool>,
+) -> Result<()> {
+    for path in boot_disk
+        .into_iter()
+        .chain(extra_disks.iter().map(Utf8PathBuf::as_path))
+    {
+        if let Some(domain) = in_use.get(path) {
+            return Err(eyre!(
+                "Disk image {path} is in use by VM '{domain}'; choose another --name"
+            ));
+        }
+    }
+    if !replace {
+        for path in extra_disks {
+            if exists(path).with_context(|| format!("Failed to check for disk image {path}"))? {
+                let vol_name = path.file_name().unwrap_or(path.as_str());
+                return Err(eyre!(
+                    "Disk image {path} already exists; remove it \
+                     (virsh vol-delete --pool default {vol_name}) or use --replace"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Create the sparse qcow2 images for `--extra-disk` in the default storage pool
+///
+/// The paths were checked with [`check_new_disk_images`]; with `replace`, an
+/// image already there is replaced. If one disk fails, the ones already
+/// created are removed.
+fn create_extra_disks(
+    paths: &[Utf8PathBuf],
+    disks: &[ExtraDisk],
+    replace: bool,
+    connect_uri: Option<&str>,
+) -> Result<()> {
+    if disks.is_empty() {
+        return Ok(());
+    }
+    // `libvirt rm` deletes disk images as files, so libvirt may still know
+    // a volume of the same name and refuse to create it again
+    run_virsh_cmd(
+        connect_uri,
+        &["pool-refresh", "default"],
+        "Failed to refresh the default storage pool",
+    )?;
+    for (idx, (path, disk)) in paths.iter().zip(disks).enumerate() {
+        if let Err(e) = create_extra_disk(path, disk.size, replace, connect_uri) {
+            remove_extra_disks(&paths[..idx], connect_uri);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Create one blank qcow2 volume in the default pool, see [`create_extra_disks`]
+fn create_extra_disk(
+    vol_path: &Utf8Path,
+    size: u64,
+    replace: bool,
+    connect_uri: Option<&str>,
+) -> Result<()> {
+    let vol_name = vol_path
+        .file_name()
+        .ok_or_else(|| eyre!("Disk path has no file name: {vol_path}"))?;
+    if replace && crate::libvirt::base_disks::remove_volume_if_exists(vol_path, connect_uri)? {
+        info!("Deleted existing disk volume: {vol_name}");
+    }
+    run_virsh_cmd(
+        connect_uri,
+        &[
+            "vol-create-as",
+            "default",
+            vol_name,
+            &size.to_string(),
+            "--format",
+            "qcow2",
+        ],
+        &format!("Failed to create extra disk volume '{vol_name}'"),
+    )
+}
+
+/// Remove extra disk images from the pool, warning about any that can't be
+///
+/// Returns those that are left.
+fn remove_extra_disks(paths: &[Utf8PathBuf], connect_uri: Option<&str>) -> Vec<Utf8PathBuf> {
+    let mut left = Vec::new();
+    for path in paths {
+        match crate::libvirt::base_disks::remove_volume_if_exists(path, connect_uri) {
+            Ok(_) => debug!("Removed extra disk image {path}"),
+            Err(e) => {
+                eprintln!("Warning: Failed to remove extra disk '{path}': {e:#}");
+                left.push(path.clone());
+            }
+        }
+    }
+    left
 }
 
 /// Determine the appropriate default storage pool path based on connection type
@@ -1000,6 +1323,8 @@ fn check_libvirt_readonly_support() -> Result<()> {
 mod tests {
     use super::*;
 
+    const GIB: u64 = 1024 * 1024 * 1024;
+
     #[test]
     fn test_parse_volume_mount_valid() {
         let result = parse_volume_mount("/tmp:mytag");
@@ -1034,6 +1359,201 @@ mod tests {
         let result = parse_volume_mount("/nonexistent/path/that/does/not/exist:mytag");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn test_parse_extra_disk() {
+        let cases: &[(&str, Result<(u64, Option<&str>), &str>)] = &[
+            ("2G", Ok((2 * GIB, None))),
+            ("512M", Ok((512 * 1024 * 1024, None))),
+            ("1073741824", Ok((GIB, None))),
+            ("2G:var", Ok((2 * GIB, Some("var")))),
+            ("1G:my-disk_1.0", Ok((GIB, Some("my-disk_1.0")))),
+            (
+                "1G:abcdefghij0123456789",
+                Ok((GIB, Some("abcdefghij0123456789"))),
+            ),
+            ("0", Err("must be greater than zero")),
+            ("0G:var", Err("must be greater than zero")),
+            ("", Err("Invalid disk size ''")),
+            (":var", Err("Invalid disk size ''")),
+            ("2X", Err("Invalid disk size '2X'")),
+            ("-1G", Err("expected e.g. 2G or 512M")),
+            ("16777216T", Err("Size too large")),
+            ("2G:", Err("Invalid extra disk name: must not be empty")),
+            ("2G:abcdefghij0123456789x", Err("longer than 20 bytes")),
+            ("2G:a b", Err("only ASCII letters, digits")),
+            ("2G:a,b", Err("only ASCII letters, digits")),
+            ("2G:a/b", Err("only ASCII letters, digits")),
+            ("2G:var:x", Err("only ASCII letters, digits")),
+            ("2G:d\u{e9}j\u{e0}", Err("only ASCII letters, digits")),
+            ("2G:ignition", Err("reserved for the Ignition config disk")),
+        ];
+        for (input, expected) in cases {
+            match (input.parse::<ExtraDisk>(), expected) {
+                (Ok(disk), Ok((bytes, name))) => {
+                    assert_eq!(disk.size, *bytes, "input {input:?}");
+                    assert_eq!(disk.name.as_deref(), *name, "input {input:?}");
+                }
+                (Err(e), Err(msg)) => {
+                    let e = e.to_string();
+                    assert!(e.contains(msg), "input {input:?}: {e:?} lacks {msg:?}");
+                }
+                (got, _) => panic!("input {input:?}: expected {expected:?}, got {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_extra_disk_serials() {
+        let cases: &[(&[&str], Result<&[&str], &str>)] = &[
+            (&[], Ok(&[])),
+            (&["2G", "1G"], Ok(&["bcvk-extra-0", "bcvk-extra-1"])),
+            (&["2G:var", "1G"], Ok(&["var", "bcvk-extra-1"])),
+            (&["2G", "1G:boot"], Ok(&["bcvk-extra-0", "boot"])),
+            // A disk may be given its own default name
+            (
+                &["2G:bcvk-extra-0", "1G"],
+                Ok(&["bcvk-extra-0", "bcvk-extra-1"]),
+            ),
+            (
+                &["2G:var", "1G:var"],
+                Err("Extra disks 0 and 1 (counting from 0) would both be named 'var'"),
+            ),
+            (
+                &["2G", "1G", "1G:bcvk-extra-0"],
+                Err("Extra disks 0 and 2 (counting from 0) would both be named 'bcvk-extra-0'"),
+            ),
+            (
+                &["2G:bcvk-extra-1", "1G"],
+                Err("Extra disks 0 and 1 (counting from 0) would both be named 'bcvk-extra-1'"),
+            ),
+        ];
+        for (args, expected) in cases {
+            let disks: Vec<ExtraDisk> = args.iter().map(|a| a.parse().unwrap()).collect();
+            match (extra_disk_serials(&disks), expected) {
+                (Ok(serials), Ok(want)) => assert_eq!(serials, *want, "args {args:?}"),
+                (Err(e), Err(msg)) => {
+                    let e = e.to_string();
+                    assert!(e.contains(msg), "args {args:?}: {e:?} lacks {msg:?}");
+                }
+                (got, _) => panic!("args {args:?}: expected {expected:?}, got {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_extra_disk_cli() {
+        let parse = |args: &[&str]| {
+            LibvirtRunOpts::try_parse_from(
+                ["run"].iter().chain(args).chain(&["quay.io/example/image"]),
+            )
+            .map(|opts| opts.extra_disks)
+        };
+        assert!(parse(&[]).unwrap().is_empty());
+        assert_eq!(
+            parse(&["--extra-disk", "2G:var", "--extra-disk=1G"]).unwrap(),
+            [
+                ExtraDisk {
+                    size: 2 * GIB,
+                    name: Some("var".into())
+                },
+                ExtraDisk {
+                    size: GIB,
+                    name: None
+                }
+            ]
+        );
+        for (arg, msg) in [
+            ("lots", "Invalid disk size 'lots'"),
+            ("1G:no/slash", "Invalid extra disk name 'no/slash'"),
+        ] {
+            let err = parse(&["--extra-disk", arg]).unwrap_err().to_string();
+            assert!(err.contains(msg), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_check_new_disk_images() {
+        let in_use: HashMap<Utf8PathBuf, String> = [
+            ("/pool/other.qcow2", "other"),
+            ("/pool/other_extra-0.qcow2", "other"),
+            ("/pool/foo_extra-0.qcow2", "foo_extra-0"),
+        ]
+        .into_iter()
+        .map(|(path, domain)| (path.into(), domain.into()))
+        .collect();
+        let existing = ["/pool/left_extra-0.qcow2", "/pool/left.qcow2"];
+        // (boot disk, extra disks, replace) -> error containing, if any
+        let cases: &[(Option<&str>, &[&str], bool, Option<&str>)] = &[
+            (Some("/pool/new.qcow2"), &[], false, None),
+            (
+                Some("/pool/new.qcow2"),
+                &["/pool/new_extra-0.qcow2", "/pool/new_extra-1.qcow2"],
+                false,
+                None,
+            ),
+            (None, &["/pool/new_extra-0.qcow2"], false, None),
+            // A leftover boot disk image is replaced as it always was
+            (Some("/pool/left.qcow2"), &[], false, None),
+            // A leftover extra disk image only with --replace
+            (
+                Some("/pool/left.qcow2"),
+                &["/pool/left_extra-0.qcow2"],
+                false,
+                Some("Disk image /pool/left_extra-0.qcow2 already exists"),
+            ),
+            (
+                Some("/pool/left.qcow2"),
+                &["/pool/left_extra-0.qcow2"],
+                true,
+                None,
+            ),
+            // Another VM's disks, never
+            (
+                Some("/pool/foo.qcow2"),
+                &["/pool/foo_extra-0.qcow2"],
+                true,
+                Some("/pool/foo_extra-0.qcow2 is in use by VM 'foo_extra-0'"),
+            ),
+            (
+                Some("/pool/other_extra-0.qcow2"),
+                &[],
+                true,
+                Some("/pool/other_extra-0.qcow2 is in use by VM 'other'"),
+            ),
+            (
+                None,
+                &["/pool/other.qcow2"],
+                false,
+                Some("/pool/other.qcow2 is in use by VM 'other'"),
+            ),
+        ];
+        for (boot_disk, extra_disks, replace, expected) in cases {
+            let extra_disks: Vec<Utf8PathBuf> = extra_disks.iter().map(Into::into).collect();
+            let result = check_new_disk_images(
+                boot_disk.map(Utf8Path::new),
+                &extra_disks,
+                &in_use,
+                *replace,
+                |path| Ok(existing.contains(&path.as_str())),
+            );
+            let case = format!("{boot_disk:?} {extra_disks:?} replace={replace}");
+            match (result, expected) {
+                (Ok(()), None) => {}
+                (Err(e), Some(msg)) => {
+                    let e = e.to_string();
+                    assert!(e.contains(msg), "{case}: {e:?} lacks {msg:?}");
+                }
+                (got, _) => panic!("{case}: expected {expected:?}, got {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_extra_disk_volume_name() {
+        assert_eq!(extra_disk_volume_name("myvm", 0), "myvm_extra-0.qcow2");
+        assert_eq!(extra_disk_volume_name("myvm", 11), "myvm_extra-11.qcow2");
     }
 
     #[test]
@@ -1148,9 +1668,14 @@ fn check_ignition_support(image: &str) -> Result<bool> {
 }
 
 /// Create a libvirt domain directly from a disk image file
+///
+/// A persistent domain is only defined, not started; a transient one is
+/// created and started.
 fn create_libvirt_domain_from_disk(
     domain_name: &str,
     disk_path: &Utf8Path,
+    extra_disk_paths: &[Utf8PathBuf],
+    extra_disk_serials: &[String],
     image_digest: &str,
     opts: &LibvirtRunOpts,
     global_opts: &crate::libvirt::LibvirtOptions,
@@ -1229,6 +1754,9 @@ fn create_libvirt_domain_from_disk(
         .with_network("none") // Use QEMU args for SSH networking instead
         .with_firmware(opts.firmware)
         .with_tpm(!opts.disable_tpm);
+    for (path, serial) in extra_disk_paths.iter().zip(extra_disk_serials) {
+        domain_builder = domain_builder.with_extra_disk(path.as_str(), serial);
+    }
     if opts.firmware_log {
         domain_builder =
             domain_builder.with_firmware_log(crate::libvirt::domain::FirmwareLogOutput::Console);
@@ -1651,16 +2179,11 @@ fn create_libvirt_domain_from_disk(
             "Failed to create transient libvirt domain",
         )?;
     } else {
-        // Define and start the domain (persistent)
+        // Define the domain (persistent); the caller starts it
         run_virsh_cmd(
             connect_uri,
             &["define", &xml_path],
             "Failed to define libvirt domain",
-        )?;
-        run_virsh_cmd(
-            connect_uri,
-            &["start", domain_name],
-            "Failed to start libvirt domain",
         )?;
     }
 
