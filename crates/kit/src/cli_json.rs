@@ -44,8 +44,8 @@ pub fn command_to_json(cmd: &Command) -> CliCommand {
     for arg in cmd.get_arguments() {
         let id = arg.get_id().as_str();
 
-        // Skip built-in help and version
-        if id == "help" || id == "version" {
+        // Skip built-in help and version, and what --help doesn't show
+        if id == "help" || id == "version" || arg.is_hide_set() {
             continue;
         }
 

@@ -57,19 +57,20 @@ fn test_basic_script() -> String {
 /// Provides secure shell access to VMs running within containers,
 /// with automatic key management and connection routing.
 #[derive(clap::Parser, Debug)]
+#[command(override_usage = "bcvk ephemeral ssh [SSH_OPTIONS] <CONTAINER_NAME> [COMMAND]...")]
 pub struct SshOpts {
+    #[clap(flatten)]
+    pub client_args: ssh::SshClientArgs,
+
     /// Name or ID of the container running the target VM
     ///
     /// This should match the container name from podman or the VM ID
     /// used when starting the ephemeral VM.
     pub container_name: String,
 
-    /// Additional SSH client arguments to pass through
-    ///
-    /// Standard ssh arguments like -v for verbose output, -L for
-    /// port forwarding, or -o for SSH options.
-    #[clap(allow_hyphen_values = true, help = "SSH arguments like -v, -L, -o")]
-    pub args: Vec<String>,
+    /// Command to run in the VM, instead of a login shell
+    #[clap(trailing_var_arg = true)]
+    pub command: Vec<String>,
 }
 
 /// Options for the test-basic subcommand
@@ -187,6 +188,9 @@ pub enum EphemeralCommands {
     TestBasic(TestBasicOpts),
 
     /// Connect to running VMs via SSH
+    ///
+    /// All options of ssh(1), like -v for verbose output, -L for port
+    /// forwarding or -o, are passed to the ssh client.
     #[clap(name = "ssh")]
     Ssh(SshOpts),
 
@@ -222,7 +226,7 @@ impl EphemeralCommands {
 
                 run_ephemeral_ssh::wait_for_ssh_ready(&opts.container_name, None, progress_bar)?;
 
-                ssh::connect_via_container(&opts.container_name, opts.args)
+                ssh::connect_via_container(&opts.container_name, opts.client_args.0, opts.command)
             }
             EphemeralCommands::Ps { json } => {
                 let containers = list_ephemeral_containers()?;
@@ -421,6 +425,69 @@ fn remove_all_ephemeral_containers(force: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ssh_opts() {
+        use clap::{CommandFactory as _, Parser as _};
+
+        SshOpts::command().debug_assert();
+
+        // (arguments, options for the client, command), the container is always "vm"
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&["vm"], &[], &[]),
+            (&["-vvv", "vm"], &["-v", "-v", "-v"], &[]),
+            (&["-T", "-4", "-t", "vm"], &["-T", "-4", "-t"], &[]),
+            (
+                &["-L", "8080:localhost:80", "vm"],
+                &["-L8080:localhost:80"],
+                &[],
+            ),
+            (
+                &["-L8080:localhost:80", "vm"],
+                &["-L8080:localhost:80"],
+                &[],
+            ),
+            (
+                &["-NvL", "8080:localhost:80", "vm", "uptime"],
+                &["-N", "-v", "-L8080:localhost:80"],
+                &["uptime"],
+            ),
+            (
+                &["-oLogLevel=DEBUG", "-q", "-o", "LogLevel=INFO", "vm"],
+                &["-oLogLevel=DEBUG", "-q", "-oLogLevel=INFO"],
+                &[],
+            ),
+            // Options also work right after the name
+            (
+                &["vm", "-L", "8080:localhost:80"],
+                &["-L8080:localhost:80"],
+                &[],
+            ),
+            (&["vm", "systemctl status"], &[], &["systemctl status"]),
+            // But not in the command
+            (&["vm", "ls", "-la", "/"], &[], &["ls", "-la", "/"]),
+            (&["vm", "ls", "--", "--help"], &[], &["ls", "--", "--help"]),
+            (&["-T", "vm", "--", "-V"], &["-T"], &["-V"]),
+        ];
+        for (args, client_args, command) in cases {
+            let opts = SshOpts::try_parse_from(["ssh"].iter().chain(*args)).unwrap();
+            assert_eq!(opts.container_name, "vm", "{args:?}");
+            assert_eq!(opts.client_args.0, *client_args, "{args:?}");
+            assert_eq!(opts.command, *command, "{args:?}");
+        }
+
+        for args in [
+            &[][..],
+            &["-v"],
+            &["-L", "8080:localhost:80"],
+            &["vm", "-L"],
+        ] {
+            assert!(
+                SshOpts::try_parse_from(["ssh"].iter().chain(args)).is_err(),
+                "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_basic_args_to_run_ssh() {
