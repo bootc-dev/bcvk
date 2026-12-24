@@ -187,17 +187,28 @@ pub fn smbios_cred_for_root_ssh(pubkey: &str) -> Result<String> {
 ///
 /// Generates configuration to create `/root/.ssh` directory (0750) and
 /// `/root/.ssh/authorized_keys` file (0600) with the Base64-encoded SSH key.
-/// Creates the file without truncating it, then appends the key so any
-/// existing authorized keys are preserved.
+/// Preserves existing authorized keys.
 pub fn key_to_root_tmpfiles_d(pubkey: &str) -> String {
+    format!(
+        "d /root/.ssh 0750 - - -\n{}",
+        key_to_authorized_keys_tmpfiles_d(pubkey, "/root/.ssh/authorized_keys")
+    )
+}
+
+/// Convert an SSH public key to systemd tmpfiles.d configuration for an
+/// arbitrary authorized-keys path.
+///
+/// The parent directory must already exist. The file is created without
+/// truncating it (so existing keys are preserved) with root ownership and mode
+/// 0600, then the Base64-decoded key is appended as its own newline-delimited
+/// entry.
+pub fn key_to_authorized_keys_tmpfiles_d(pubkey: &str, authorized_keys_path: &str) -> String {
     // `f` creates the file without truncating it; `w+~` appends the
     // Base64-decoded key.  Delimit the entry with newlines so it stays valid
     // even when an existing authorized_keys file has no trailing newline.
     let key = format!("\n{}\n", pubkey.trim_end());
     let buf = data_encoding::BASE64.encode(key.as_bytes());
-    format!(
-        "d /root/.ssh 0750 - - -\nf /root/.ssh/authorized_keys 0600 root - - -\nw+~ /root/.ssh/authorized_keys - - - - {buf}\n"
-    )
+    format!("f {authorized_keys_path} 0600 root - - -\nw+~ {authorized_keys_path} - - - - {buf}\n")
 }
 
 #[cfg(test)]
@@ -214,6 +225,15 @@ mod tests {
     fn test_key_to_root_tmpfiles_d() {
         let expected = "d /root/.ssh 0750 - - -\nf /root/.ssh/authorized_keys 0600 root - - -\nw+~ /root/.ssh/authorized_keys - - - - CnNzaC1yc2EgQUFBQUIzTnphQzF5YzJFQUFBQURBUUFCQUFBQkFRQy4uLgo=\n";
         assert_eq!(key_to_root_tmpfiles_d(STUBKEY), expected);
+    }
+
+    #[test]
+    fn test_key_to_custom_authorized_keys_tmpfiles_d() {
+        let expected = "f /etc/ssh/auth_keys/root 0600 root - - -\nw+~ /etc/ssh/auth_keys/root - - - - CnNzaC1yc2EgQUFBQUIzTnphQzF5YzJFQUFBQURBUUFCQUFBQkFRQy4uLgo=\n";
+        assert_eq!(
+            key_to_authorized_keys_tmpfiles_d(STUBKEY, "/etc/ssh/auth_keys/root"),
+            expected
+        );
     }
 
     /// Test SMBIOS credential generation and format validation
