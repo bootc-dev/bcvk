@@ -268,8 +268,9 @@ Mount raw disk images as block devices:
 
 For SSH port forwarding (recommended), use **bcvk ephemeral ssh** with **-L** or **-R**:
 
-    # Forward VM port 80 to localhost:8080
-    bcvk ephemeral ssh myvm -L 8080:localhost:80
+    # Forward VM port 80 to localhost:8080. This needs a VM started with
+    # --network host, as the ssh client runs in its container.
+    bcvk ephemeral ssh -L 8080:localhost:80 myvm
 
 For network-level port forwarding via podman, configure slirp4netns:
 

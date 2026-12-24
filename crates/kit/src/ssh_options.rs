@@ -91,6 +91,9 @@ pub struct SshConnectionOptions {
     pub allocate_tty: bool,
     /// Suppress output to stdout/stderr (default: false)
     pub suppress_output: bool,
+    /// Arguments for the ssh client itself, like `-L 8080:localhost:80`.
+    /// They win over the options bcvk sets on its own.
+    pub client_args: Vec<String>,
 }
 
 impl Default for SshConnectionOptions {
@@ -99,6 +102,7 @@ impl Default for SshConnectionOptions {
             common: CommonSshOptions::default(),
             allocate_tty: true,
             suppress_output: false,
+            client_args: vec![],
         }
     }
 }
@@ -117,6 +121,7 @@ impl SshConnectionOptions {
             },
             allocate_tty: false,
             suppress_output: true,
+            client_args: vec![],
         }
     }
 }
