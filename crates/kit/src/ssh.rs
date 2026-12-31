@@ -131,6 +131,9 @@ fn build_podman_ssh_command(
         cmd.args(["exec", "--", container_name, "ssh"]);
     }
 
+    // Before our own options, since ssh keeps the first value it sees
+    cmd.args(&options.client_args);
+
     let keypath = Utf8Path::new("/run/tmproot")
         .join(CONTAINER_STATEDIR.trim_start_matches('/'))
         .join("ssh");
@@ -140,7 +143,8 @@ fn build_podman_ssh_command(
     cmd.args(["-o", "BatchMode=yes"]);
 
     if options.allocate_tty {
-        cmd.arg("-t");
+        // Not -t, which would win over a -T or RequestTTY=no in client_args
+        cmd.args(["-o", "RequestTTY=yes"]);
     }
 
     cmd.arg("root@127.0.0.1");
@@ -202,6 +206,7 @@ pub fn connect_captured(container_name: &str, args: Vec<String>) -> Result<Captu
         allocate_tty: false,
         suppress_output: false,
         common: CommonSshOptions::default(),
+        client_args: vec![],
     };
     let mut cmd = build_podman_ssh_command(container_name, &args, &options)?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -218,8 +223,18 @@ pub fn connect_captured(container_name: &str, args: Vec<String>) -> Result<Captu
 }
 
 /// Convenience function for connecting with error handling (non-zero exit = error)
-pub fn connect_via_container(container_name: &str, args: Vec<String>) -> Result<()> {
-    let status = connect(container_name, args, &SshConnectionOptions::default())?;
+///
+/// `client_args` are options for the ssh client, `command` is what to run in the VM.
+pub fn connect_via_container(
+    container_name: &str,
+    client_args: Vec<String>,
+    command: Vec<String>,
+) -> Result<()> {
+    let options = SshConnectionOptions {
+        client_args,
+        ..Default::default()
+    };
+    let status = connect(container_name, command, &options)?;
     if !status.success() {
         return Err(eyre!(
             "SSH connection failed with exit code: {:?}",
@@ -256,6 +271,60 @@ fn verify_container_running(container_name: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Options of ssh(1) without a value
+const SSH_FLAGS: &str = "46AaCfGgKkMNnqsTtVvXxYy";
+/// Options of ssh(1) that take a value
+const SSH_OPTIONS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/// Options of ssh(1), collected to pass them to the ssh client.
+///
+/// clap has to know them all, to tell the value of an option from the
+/// container name after it.
+#[derive(Debug, Clone)]
+pub struct SshClientArgs(pub Vec<String>);
+
+/// An argument for each letter in `letters`, with the letter as its id
+fn short_args(letters: &'static str) -> impl Iterator<Item = clap::Arg> {
+    letters.char_indices().map(|(i, c)| {
+        clap::Arg::new(&letters[i..i + 1])
+            .short(c)
+            .action(clap::ArgAction::Append)
+            .hide(true)
+    })
+}
+
+impl clap::Args for SshClientArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        // Flags get an empty value, to have an index for each time they are given
+        cmd.args(short_args(SSH_FLAGS).map(|arg| arg.num_args(0).default_missing_value("")))
+            .args(short_args(SSH_OPTIONS))
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for SshClientArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut args = Vec::new();
+        for arg in short_args(SSH_FLAGS).chain(short_args(SSH_OPTIONS)) {
+            let id = arg.get_id().as_str();
+            let indices = matches.indices_of(id).into_iter().flatten();
+            let values = matches.get_many::<String>(id).into_iter().flatten();
+            args.extend(indices.zip(values).map(|(i, v)| (i, format!("-{id}{v}"))));
+        }
+        // Keep the order, as the last one of -t and -T wins
+        args.sort();
+        Ok(Self(args.into_iter().map(|(_, arg)| arg).collect()))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
 }
 
 /// Build SSH command with proper argument handling
@@ -352,5 +421,29 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(result4, "systemctl is-system-running '||' true");
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_ssh_command_layout() {
+        let options = SshConnectionOptions {
+            client_args: strings(&["-T", "-L", "8080:localhost:80"]),
+            ..Default::default()
+        };
+        let cmd =
+            build_podman_ssh_command("vm", &strings(&["systemctl", "status"]), &options).unwrap();
+        let argv: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+
+        // The client options come right after "ssh", before our own
+        let ssh = argv.iter().position(|a| *a == "ssh").unwrap();
+        assert_eq!(
+            argv[ssh + 1..ssh + 5],
+            ["-T", "-L", "8080:localhost:80", "-i"]
+        );
+        assert!(!argv.contains(&"-t"), "{argv:?}");
+        assert_eq!(argv[argv.len() - 2..], ["--", "systemctl status"]);
     }
 }

@@ -4,7 +4,7 @@ bcvk-ephemeral-ssh - Connect to running VMs via SSH
 
 # SYNOPSIS
 
-**bcvk ephemeral ssh** *CONTAINER_NAME* \[*SSH_ARGS*\]
+**bcvk ephemeral ssh** \[*SSH_OPTIONS*\] *CONTAINER_NAME* \[*COMMAND*\]
 
 # DESCRIPTION
 
@@ -26,7 +26,7 @@ will fail to authenticate.
 1. Queries the podman container to find the VM's SSH port
 2. Retrieves the SSH private key from the container
 3. Connects using the dynamically assigned port and key
-4. Passes any additional arguments to the ssh client
+4. Passes any ssh options to the ssh client, and runs the command in the VM
 
 ## VM Lifecycle
 
@@ -50,9 +50,9 @@ For automatic cleanup on SSH exit, use **bcvk-ephemeral-run-ssh**(8) instead.
 
     This argument is required.
 
-**ARGS**
+**COMMAND**
 
-    SSH arguments like -v, -L, -o
+    Command to run in the VM, instead of a login shell
 
 <!-- END GENERATED OPTIONS -->
 
@@ -80,18 +80,26 @@ View journal logs:
 
 ## SSH Options
 
+All options of **ssh**(1) go to the ssh client. They have to come before the
+command.
+
 Enable verbose output for debugging connection issues:
 
-    bcvk ephemeral ssh myvm -v
+    bcvk ephemeral ssh -v myvm
 
 Forward a local port to the VM:
 
-    bcvk ephemeral ssh myvm -L 8080:localhost:80
+    bcvk ephemeral ssh -L 8080:localhost:80 myvm
     # Access VM's port 80 at localhost:8080
 
 Reverse port forwarding (expose host port to VM):
 
-    bcvk ephemeral ssh myvm -R 3000:localhost:3000
+    bcvk ephemeral ssh -R 3000:localhost:3000 myvm
+
+The ssh client runs in the container of the VM, so `localhost` on this side of
+a forward is the container and not the host. To use ports of the host, start the
+VM with **--network host**. The ssh port of the VM (2222) is then taken on the
+host too, so only one such VM can run at a time.
 
 ## Typical Workflow
 
