@@ -128,7 +128,7 @@ const IGNITION_FW_CFG_NAME: &str = "opt/com.coreos/config";
 const SSH_CREDENTIAL_PATH: &str = "/run/qemu/ssh-credential";
 
 /// virtio-blk serial name for Ignition configuration (per FCOS documentation)
-const IGNITION_SERIAL_NAME: &str = "ignition";
+pub(crate) const IGNITION_SERIAL_NAME: &str = "ignition";
 
 /// Mount path for Ignition config inside the container
 const IGNITION_CONFIG_MOUNT_PATH: &str = "/run/ignition-config.json";

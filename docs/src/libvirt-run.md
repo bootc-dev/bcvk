@@ -45,6 +45,31 @@ mkdir -p /mnt/src
 mount -t virtiofs src /mnt/src
 ```
 
+## Extra Disks
+
+Attach blank disks with `--extra-disk SIZE[:NAME]`, repeated once per disk,
+for example to test a separate `/var` or `/boot`:
+
+```bash
+bcvk libvirt run \
+  --extra-disk 2G:var \
+  --extra-disk 1G \
+  quay.io/centos-bootc/centos-bootc:stream10
+```
+
+NAME becomes the disk's serial number, so the guest finds it at
+`/dev/disk/by-id/virtio-NAME`: `/dev/disk/by-id/virtio-var` here. A disk
+without a NAME is named `bcvk-extra-N` for the Nth disk (from 0), so the
+second one is `/dev/disk/by-id/virtio-bcvk-extra-1`. A NAME has at most 20
+ASCII letters, digits, `-`, `_` or `.`, and names must be unique. Use
+these paths rather than `/dev/vdX` names, which depend on the order in which
+the guest finds the disks.
+
+They are sparse qcow2 images in the libvirt storage pool, named after the VM
+(`VMNAME_extra-N.qcow2`), and `bcvk libvirt rm` removes them with the VM.
+For a `--transient` VM they are removed from the pool once the VM has
+started, and go away when it stops.
+
 ## Container Storage Integration
 
 Access host container storage for bootc upgrades:
