@@ -748,4 +748,23 @@ mod tests {
             ["--read-only", "--env=FOO=bar"]
         );
     }
+
+    #[test]
+    fn test_ssh_authorized_keys_path() {
+        use clap::Parser;
+
+        let opts = ToDiskOpts::try_parse_from([
+            "bcvk",
+            "test:latest",
+            "/tmp/test.img",
+            "--ssh-authorized-keys-path",
+            "/etc/ssh/auth_keys/root",
+        ])
+        .expect("custom SSH authorized-keys path must parse");
+
+        assert_eq!(
+            opts.additional.common.ssh_authorized_keys_path.as_deref(),
+            Some(camino::Utf8Path::new("/etc/ssh/auth_keys/root"))
+        );
+    }
 }

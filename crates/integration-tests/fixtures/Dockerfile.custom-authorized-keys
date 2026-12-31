@@ -1,0 +1,8 @@
+ARG BASE_IMAGE=quay.io/centos-bootc/centos-bootc:stream10
+
+FROM ${BASE_IMAGE}
+
+# Deliberately use a non-default location for root's authorized keys.
+RUN mkdir -p /etc/ssh/auth_keys \
+    && printf 'AuthorizedKeysFile /etc/ssh/auth_keys/%%u\n' \
+        > /etc/ssh/sshd_config.d/99-custom-authorized-keys.conf

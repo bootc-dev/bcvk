@@ -93,6 +93,23 @@ fn test_run_ephemeral_ssh_command() -> TestResult {
 }
 integration_test!(test_run_ephemeral_ssh_command);
 
+/// Test SSH access when the image uses a custom AuthorizedKeysFile location.
+fn test_run_ephemeral_ssh_custom_authorized_keys_path() -> TestResult {
+    let sh = shell()?;
+    let bck = get_bck_command()?;
+    let label = INTEGRATION_TEST_LABEL;
+    let image = build_fixture_image("custom-authorized-keys")?;
+
+    cmd!(
+        sh,
+        "{bck} ephemeral run-ssh --label {label} --ssh-authorized-keys-path /etc/ssh/auth_keys/root {image} -- true"
+    )
+    .run()?;
+
+    Ok(())
+}
+integration_test!(test_run_ephemeral_ssh_custom_authorized_keys_path);
+
 /// Test that the container is cleaned up when SSH exits
 fn test_run_ephemeral_ssh_cleanup() -> TestResult {
     let sh = shell()?;

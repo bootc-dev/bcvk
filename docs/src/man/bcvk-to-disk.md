@@ -115,6 +115,10 @@ The installation process:
 
     Generate SSH keypair and inject via systemd credentials
 
+**--ssh-authorized-keys-path**=*PATH*
+
+    Guest /etc path for the generated root SSH public key; its parent must exist (default: /root/.ssh/authorized_keys)
+
 **--virtiofsd**=*VIRTIOFSD_BINARY*
 
     Path to virtiofsd binary (overrides auto-detection)
